@@ -9,7 +9,7 @@
   RENDER_EXTERNAL_URL — подставляет Render; нужен для вебхука Telegram
 Команда админки: /admin
 """
-import base64, hashlib, html, json, os, sqlite3, threading, time
+import base64, hashlib, html, json, os, re, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -174,13 +174,20 @@ def tonapi(path):
         r.raise_for_status(); return r.json()
     raise RuntimeError('TonAPI перегружен')
 
-_rate = {'usd': 0.0, 'at': 0}
+_rate = {'usd': 0.0, 'uah': 0.0, 'ch': '', 'at': 0}
+def _refresh_rate():
+    if time.time() - _rate['at'] <= 300: return
+    try:
+        ton = tonapi('/v2/rates?tokens=ton&currencies=usd,uah')['rates']['TON']
+        _rate['usd'] = float(ton['prices']['USD'])
+        _rate['uah'] = float(ton['prices'].get('UAH') or 0)
+        _rate['ch'] = str((ton.get('diff_24h') or {}).get('USD') or '').replace(' ', '')
+        _rate['at'] = time.time()
+    except Exception: pass
 def ton_usd():
-    if time.time() - _rate['at'] > 300:
-        try:
-            _rate['usd'] = float(tonapi('/v2/rates?tokens=ton&currencies=usd')['rates']['TON']['prices']['USD']); _rate['at'] = time.time()
-        except Exception: pass
-    return _rate['usd']
+    _refresh_rate(); return _rate['usd']
+def ton_rates():
+    _refresh_rate(); return _rate
 
 def usd(v): return f'≈ ${fmt(v, 2)}' if v >= 0.01 else ''
 
@@ -281,10 +288,48 @@ def scr_home(u):
             f'TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.\n\n'
             + (f'Слежу за {len(a)} {"адресом" if len(a) == 1 else "адресами"} и пишу о каждом поступлении 🔔' if a else
                'Привяжи адрес кошелька, и я буду писать о каждом поступлении 🔔'))
-    kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📋 Мои адреса', 'm:addrs')],
-          [B('➕ Привязать адрес', 'm:add'), B('⚙️ Уведомления', 'm:set')], [B('❓ Помощь', 'm:help')]]
+    kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📈 Курс TON', 'm:price')],
+          [B('📋 Мои адреса', 'm:addrs'), B('⚙️ Уведомления', 'm:set')],
+          [B('✍️ Разработчику', 'm:fb'), B('❓ Помощь', 'm:help')]]
     if is_admin(u): kb.append([B('🛠 Админка', 'ad:home')])
     return text, kb
+
+def scr_price():
+    r = ton_rates()
+    if not r['usd']: return '📈 <b>Курс TON</b>\n\nНе удалось получить курс, попробуй через минуту.', [[B('🔄 Обновить', 'm:price'), B('‹ Назад', 'm:home')]]
+    ch = r.get('ch') or ''
+    text = ('📈 <b>Курс TON</b>\n\n'
+            f'1 TON = <b>${fmt(r["usd"], 4)}</b>' + (f'  ({H(ch)} за 24ч)' if ch else '') + '\n'
+            + (f'1 TON ≈ {fmt(r["uah"], 2)} ₴\n' if r.get('uah') else '')
+            + '\n💱 Пересчёт: напиши «10 ton», «50 usd» или «100 грн».')
+    return text, [[B('🔄 Обновить', 'm:price'), B('‹ Назад', 'm:home')]]
+
+def convert(text):
+    m = re.match(r'^([0-9]+[.,]?[0-9]*)\s*(ton|тон|usd|\$|долл\w*|uah|грн|₴)\.?$', (text or '').strip(), re.I)
+    if not m: return None
+    val = float(m.group(1).replace(',', '.')); unit = m.group(2).lower()
+    r = ton_rates(); up = r['usd']; hp = r['uah']
+    if not up or val <= 0: return None
+    if unit in ('ton', 'тон'):
+        out = f'{fmt(val)} TON ≈ <b>${fmt(val * up, 2)}</b>' + (f' ≈ {fmt(val * hp, 2)} ₴' if hp else '')
+    elif unit in ('uah', 'грн', '₴'):
+        if not hp: return None
+        t = val / hp; out = f'{fmt(val, 2)} ₴ ≈ <b>{fmt(t)} TON</b> ≈ ${fmt(t * up, 2)}'
+    else:
+        t = val / up; out = f'${fmt(val, 2)} ≈ <b>{fmt(t)} TON</b>' + (f' ≈ {fmt(t * hp, 2)} ₴' if hp else '')
+    return '💱 ' + out
+
+def admin_ids():
+    if not ADMINS: return []
+    rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
+    return [r[0] for r in rows]
+
+def feedback_send(u, chat, text):
+    who = (u.get('first_name') or '—') + (f' @{u["username"]}' if u.get('username') else '')
+    ids = admin_ids()
+    for aid in ids:
+        send(aid, f'✉️ <b>Сообщение разработчику</b>\nОт {H(who)} <code>{u["id"]}</code>\n\n{H(text)}', [[B('↩️ Ответить', f'ad:reply:{u["id"]}')]])
+    send(chat, 'Отправлено разработчику ✅ Ответ придёт сюда же.' if ids else 'Разработчик пока недоступен, попробуй позже.', [[B('‹ В меню', 'm:home')]])
 
 def scr_addrs(u):
     a = user_addrs(u['id'])
@@ -326,7 +371,9 @@ HELP = ('<b>Помощь</b>\n\n'
         '💼 <b>Открыть кошелёк</b> — Starlify Wallet прямо в Telegram (кнопка «Кошелёк» внизу тоже его открывает)\n'
         '➕ <b>Привязать адрес</b> — пришли адрес TON-кошелька, и я буду писать о каждом поступлении\n'
         '💰 <b>Баланс</b> — TON и токены на привязанных адресах\n'
-        '⚙️ <b>Уведомления</b> — включить, выключить, порог мелких сумм, скам\n\n'
+        '📈 <b>Курс TON</b> — цена в $ и ₴; напиши «10 ton» или «50 usd» для пересчёта\n'
+        '⚙️ <b>Уведомления</b> — включить, выключить, порог мелких сумм, скам\n'
+        '✍️ <b>Разработчику</b> — отправить вопрос или идею, ответ придёт сюда\n\n'
         'Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю')
 
 def link_address(u, chat, raw, msg_id=None):
@@ -349,7 +396,8 @@ def on_message(m):
     text = (m.get('text') or '').strip()
     st = pending.get(chat)
     if st and text and not text.startswith('/'):
-        if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason'): return admin_input(chat, u, st, text)
+        if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
+        if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
         if st['t'] == 'add':
             pending.pop(chat, None)
             raw = parse_address(text)
@@ -359,6 +407,7 @@ def on_message(m):
     if cmd in ('/start', '/menu'):
         t, kb = scr_home(u); return send(chat, t, kb)
     if cmd == '/help': return send(chat, HELP, [[B('‹ В меню', 'm:home')]])
+    if cmd == '/price': t, kb = scr_price(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
     if cmd == '/list': t, kb = scr_addrs(u); return send(chat, t, kb)
     if cmd == '/admin':
@@ -367,7 +416,9 @@ def on_message(m):
     if admin and cmd in ('/ban', '/unban', '/user', '/banaddr', '/unbanaddr', '/broadcast'): return admin_command(chat, u, text)
     raw = parse_address(text)
     if raw: return link_address(u, chat, raw)
-    t, kb = scr_home(u); send(chat, 'Не понял 🙂 Пришли адрес TON-кошелька или выбери действие:', kb)
+    conv = convert(text)
+    if conv: return send(chat, conv, [[B('📈 Курс TON', 'm:price'), B('‹ В меню', 'm:home')]])
+    t, kb = scr_home(u); send(chat, 'Не понял 🙂 Пришли адрес, сумму («10 ton») или выбери действие:', kb)
 
 def on_callback(cq):
     u = cq.get('from') or {}; msg = cq.get('message') or {}; chat = msg.get('chat', {}).get('id'); mid = msg.get('message_id')
@@ -384,6 +435,10 @@ def on_callback(cq):
     elif data == 'm:addrs': t, kb = scr_addrs(u)
     elif data == 'm:help': t, kb = HELP, [[B('‹ В меню', 'm:home')]]
     elif data == 'm:set': t, kb = scr_settings(u)
+    elif data == 'm:price': t, kb = scr_price()
+    elif data == 'm:fb':
+        pending[chat] = {'t': 'fb'}
+        t, kb = 'Напиши сообщение — оно уйдёт разработчику (вопрос, идея или проблема).', [[B('Отмена', 'm:home')]]
     elif data == 'm:add':
         pending[chat] = {'t': 'add'}
         t, kb = 'Пришли адрес TON-кошелька одним сообщением (UQ… или EQ…)', [[B('Отмена', 'm:home')]]
@@ -570,6 +625,9 @@ def admin_callback(chat, mid, u, data):
     elif parts[1] == 'msg':
         pending[chat] = {'t': 'msg', 'target': int(parts[2])}
         t, kb = 'Напиши сообщение для пользователя. Оно придёт от имени бота', [[B('Отмена', f'ad:u:{parts[2]}')]]
+    elif parts[1] == 'reply':
+        pending[chat] = {'t': 'adreply', 'target': int(parts[2])}
+        t, kb = 'Напиши ответ — он уйдёт пользователю от имени разработчика', [[B('Отмена', f'ad:u:{parts[2]}')]]
     elif data == 'ad:find':
         pending[chat] = {'t': 'find'}; t, kb = 'Пришли @логин, id или адрес кошелька', [[B('Отмена', 'ad:home')]]
     elif data == 'ad:bc':
@@ -600,6 +658,9 @@ def admin_input(chat, u, st, text):
         r = send(st['target'], f'✉️ <b>Сообщение от Starlify</b>\n\n{H(text)}')
         t, kb = adm_card(st['target'])
         return send(chat, ('✅ Отправлено\n\n' if r.get('ok') else '⚠️ Не доставлено (пользователь заблокировал бота?)\n\n') + t, kb)
+    if st['t'] == 'adreply':
+        r = send(st['target'], f'✉️ <b>Ответ разработчика</b>\n\n{H(text)}')
+        return send(chat, '✅ Ответ отправлен' if r.get('ok') else '⚠️ Не доставлено (пользователь остановил бота?)')
     if st['t'] == 'wreason':
         ban_wallet(st['raw'], text.strip()); t, kb = adm_wallet(st['raw']); return send(chat, t, kb)
     if st['t'] == 'reason':
@@ -736,7 +797,8 @@ def setup_telegram():
     log('webhook:', r.get('ok'), r.get('description', ''))
     tg('setChatMenuButton', menu_button={'type': 'web_app', 'text': 'Кошелёк', 'web_app': {'url': WALLET_URL}})
     tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'balance', 'description': 'Баланс'},
-                                  {'command': 'list', 'description': 'Мои адреса'}, {'command': 'help', 'description': 'Помощь'}])
+                                  {'command': 'price', 'description': 'Курс TON'}, {'command': 'list', 'description': 'Мои адреса'},
+                                  {'command': 'help', 'description': 'Помощь'}])
     tg('setMyShortDescription', short_description='TON-кошелёк и уведомления о поступлениях')
 
 def main():
