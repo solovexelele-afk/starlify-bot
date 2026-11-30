@@ -3,6 +3,7 @@
 import hashlib, re, secrets
 
 import pay
+import balance  # noqa: E402
 
 ROLES = {'owner': 'владелец', 'admin': 'админ', 'viewer': 'наблюдатель'}
 MAX_PROJECTS = 20
@@ -13,6 +14,7 @@ def init():
     pay.D.run("""CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, owner BIGINT, name TEXT, wallet TEXT,
                  key_hash TEXT, test_hash TEXT, webhook TEXT, secret TEXT, created BIGINT)""")
     pay.D.run('CREATE TABLE IF NOT EXISTS members (project TEXT, tg_id BIGINT, role TEXT, UNIQUE (project, tg_id))')
+    balance.init()
 
 # ---------------------------------------------------------------- данные
 def get(pid):
@@ -88,7 +90,7 @@ def scr_project(u, p):
             f'Счетов оплачено: {cnt.get("paid", 0)}, ждут оплаты: {cnt.get("active", 0)}')
     kb = []
     if r in ('owner', 'admin'): kb.append([_b('🧾 Выставить счёт', f'p:j:inv:{p["id"]}'), _b('🧪 Тестовый', f'p:j:tinv:{p["id"]}')])
-    kb.append([_b('📜 Последние счета', f'p:j:hist:{p["id"]}')])
+    kb.append([_b('📜 Последние счета', f'p:j:hist:{p["id"]}')] + ([_b('💰 Баланс', f'p:j:bal:{p["id"]}')] if balance.enabled() else []))
     if r == 'owner':
         kb += [[_b('🔑 API-ключ', f'p:j:key:{p["id"]}'), _b('🧪 Тестовый ключ', f'p:j:tkey:{p["id"]}')],
                [_b('🔗 Вебхук', f'p:j:hook:{p["id"]}'), _b('👛 Кошелёк', f'p:j:wal:{p["id"]}')],
@@ -101,7 +103,7 @@ def scr_team(p):
     rows = pay.D.run('SELECT tg_id, role FROM members WHERE project=?', (p['id'],), fetch=True)
     lines = [f'• {pay.H(pay.seller_name(t) or str(t))}: {ROLES[r]}' for t, r in rows]
     text = (f'<b>Команда «{pay.H(p["name"])}»</b>\n\n' + ('\n'.join(lines) or 'Пока только ты.')
-            + '\n\nАдмин выставляет счета, наблюдатель только смотрит. Ключи и вебхук видишь только ты.')
+            + '\n\nАдмин выставляет счета и может выводить деньги с баланса, наблюдатель только смотрит. Ключи и вебхук видишь только ты.')
     kb = [[_b(f'✖️ Убрать {pay.seller_name(t) or t}', f'p:j:del:{p["id"]}:{t}')] for t, _ in rows]
     return text, kb + [[_b('➕ Добавить человека', f'p:j:add:{p["id"]}')]] + _back(p['id'])
 
@@ -116,7 +118,8 @@ def history(p):
 # права на действия: всё, чего нет в списке, доступно любому участнику
 NEED = {'inv': ('owner', 'admin'), 'tinv': ('owner', 'admin'), 'key': ('owner',), 'keyyes': ('owner',), 'tkey': ('owner',),
         'tkeyyes': ('owner',), 'hook': ('owner',), 'wal': ('owner',), 'setwal': ('owner',), 'team': ('owner',),
-        'add': ('owner',), 'role': ('owner',), 'del': ('owner',), 'ren': ('owner',)}
+        'add': ('owner',), 'role': ('owner',), 'del': ('owner',), 'ren': ('owner',),
+        'wd': ('owner', 'admin'), 'wdok': ('owner', 'admin'), 'jarin': ('owner', 'admin'), 'jarout': ('owner',), 'mode': ('owner',)}
 
 def callback(u, chat, mid, data):
     """data: действие[:проект[:аргументы]]"""
@@ -130,6 +133,7 @@ def callback(u, chat, mid, data):
     r = role(p, u['id'])
     if not r or r not in NEED.get(act, tuple(ROLES)): return show(chat, mid, *scr_list(u))
     pid = p['id']
+    if act in balance.ACTS: return balance.callback(u, chat, mid, act, p, parts)
     ask = lambda kind, text: (pay.C.pending.__setitem__(chat, {'t': kind, 'j': pid}), show(chat, mid, text, _back(pid)))[1]
     if act == 'inv': return ask('pay_jinv', 'Сумма, валюта и описание, например:\n<code>5 GRAM за кофе</code>')
     if act == 'tinv': return ask('pay_jtinv', '🧪 Сумма в тестовых GRAM и описание:\n<code>0.05 GRAM проверка</code>')
@@ -177,8 +181,9 @@ def on_input(u, chat, kind, text, pid=None):
         except pay.PayError as e: return send(chat, pay.H(str(e)), _back())
         return send(chat, *scr_project(u, p))
     p = get(pid); r = role(p, u['id'])
-    need = ('owner', 'admin') if kind in ('pay_jinv', 'pay_jtinv') else ('owner',)
+    need = ('owner', 'admin') if kind in ('pay_jinv', 'pay_jtinv', 'pay_jwd', 'pay_jjin') else ('owner',)
     if r not in need: return send(chat, *scr_list(u))       # роль могли забрать, пока человек печатал
+    if kind in ('pay_jwd', 'pay_jjin', 'pay_jjout'): return balance.on_input(u, chat, kind, text, p)
     if kind == 'pay_jren':
         name = clean_name(text)
         if name: pay.D.run('UPDATE projects SET name=? WHERE id=?', (name, pid))

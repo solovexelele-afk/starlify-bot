@@ -22,6 +22,7 @@ _lock = threading.Lock()
 class PayError(Exception): pass
 
 import projects  # noqa: E402  (использует этот модуль)
+import balance   # noqa: E402
 
 def init(core):
     global C, H, D
@@ -38,6 +39,8 @@ def init(core):
         try: D.run(f'ALTER TABLE {table} ADD COLUMN {col}')
         except Exception: pass      # колонка уже есть
     try: D.run("ALTER TABLE invoices ADD COLUMN project TEXT DEFAULT ''")
+    except Exception: pass
+    try: D.run('ALTER TABLE invoices ADD COLUMN nofee INTEGER DEFAULT 0')
     except Exception: pass
     projects.init()
     if D is not C.db: move_data()
@@ -87,8 +90,12 @@ def fee_units(units, asset):
     if not C.parse_address(FEE_WALLET) or (asset == 'TON' and f < MIN_TON_FEE): return 0
     return f
 
+def fee_of(inv):
+    """На баланс проекта поступления без комиссии: она берётся при выводе."""
+    return 0 if inv['nofee'] else fee_units(int(inv['units']), inv['asset'])
+
 # ---------------------------------------------------------------- счета
-COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx, testnet, project'
+COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx, testnet, project, nofee'
 def _row(r): return dict(zip(COLS.replace(' ', '').split(','), r)) if r else None
 def get_invoice(iid): return _row(D.one(f'SELECT {COLS} FROM invoices WHERE id=?', (str(iid),)))
 def page_url(iid): return f'{PAY_URL}/pay/i/{iid}'
@@ -98,7 +105,7 @@ def public(inv):
     u = int(inv['units']); d = inv['decimals']
     return {'testnet': bool(inv['testnet']), 'invoice_id': inv['id'], 'status': inv['status'], 'amount': human(u, d), 'currency': inv['symbol'],
             'token_address': None if inv['asset'] == 'TON' else C.friendly(inv['asset']),
-            'fee': human(fee_units(u, inv['asset']), d), 'description': inv['description'] or '', 'payload': inv['payload'] or '',
+            'fee': human(fee_of(inv), d), 'description': inv['description'] or '', 'payload': inv['payload'] or '',
             'created_at': inv['created'], 'expires_at': inv['expires'], 'paid_at': inv['paid_at'],
             'payer': C.friendly(inv['payer']) if inv['payer'] else None, 'tx_id': inv['tx'],
             'pay_url': page_url(inv['id']), 'bot_url': f'https://t.me/{BOT_NAME}?start=inv_{inv["id"]}'}
@@ -156,16 +163,20 @@ def create_invoice(mc, p):
     if D.one("SELECT count(*) FROM invoices WHERE tg_id=? AND status='active'", (mc['tg_id'],))[0] >= MAX_ACTIVE:
         raise PayError('TOO_MANY_ACTIVE_INVOICES')
     iid = secrets.token_hex(8)
-    D.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet, project) '
-             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?)",
-             (iid, mc['tg_id'], mc['wallet'], asset, sym, dec, str(units), str(p.get('description') or '')[:300],
-              str(p.get('payload') or '')[:1000], url, t, t + ttl, test, mc.get('project', '')))
+    wallet, nofee = mc['wallet'], 0
+    pid = mc.get('project')
+    if pid and asset == 'TON' and balance.enabled() and bool(test) == balance.TEST and balance._mode(pid) == 'balance':
+        wallet, nofee = balance.raw_address(pid), 1
+    D.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet, project, nofee) '
+             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)",
+             (iid, mc['tg_id'], wallet, asset, sym, dec, str(units), str(p.get('description') or '')[:300],
+              str(p.get('payload') or '')[:1000], url, t, t + ttl, test, mc.get('project', ''), nofee))
     return get_invoice(iid)
 
 # ---------------------------------------------------------------- проверка оплаты в блокчейне
 def match(inv, events):
     """Найти перевод по комментарию. Принимаем сумму за вычетом комиссии: она уходит отдельным переводом."""
-    need = int(inv['units']) - fee_units(int(inv['units']), inv['asset'])
+    need = int(inv['units']) - fee_of(inv)
     for ev in events:
         if ev.get('in_progress') or int(ev.get('timestamp') or 0) < inv['created'] - 60 or int(ev.get('timestamp') or 0) > inv['expires']: continue
         for a in ev.get('actions', []):
@@ -239,6 +250,8 @@ def watcher():
         except Exception as e: C.log('pay error', repr(e))
         try: send_hooks()
         except Exception as e: C.log('hook error', repr(e))
+        try: balance.check()
+        except Exception as e: C.log('withdraw error', repr(e))
         time.sleep(6)
 
 # ---------------------------------------------------------------- HTTP
@@ -323,7 +336,7 @@ def seller_of(inv):
     return p['name'] + ' · ' + seller_name(inv['tg_id']) if p else seller_name(inv['tg_id'])
 
 def info(inv):
-    u = int(inv['units']); fee = fee_units(u, inv['asset'])
+    u = int(inv['units']); fee = fee_of(inv)
     status = 'expired' if inv['status'] == 'active' and C.now() > inv['expires'] else inv['status']
     return {'testnet': bool(inv['testnet']), 'status': status, 'expires': inv['expires'], 'currency': inv['symbol'], 'asset': inv['asset'], 'decimals': inv['decimals'],
             'main': str(u - fee), 'fee': str(fee), 'fee_to': FEE_WALLET, 'to': C.friendly(inv['wallet']), 'comment': comment(inv['id']),
@@ -333,7 +346,7 @@ def wallet_link(iid): return f'{C.WALLET_URL}?invoice={iid}'
 
 def invoice_page(inv):
     import segno
-    p = public(inv); u = int(inv['units']); fee = fee_units(u, inv['asset']); to = C.friendly(inv['wallet'])
+    p = public(inv); u = int(inv['units']); fee = fee_of(inv); to = C.friendly(inv['wallet'])
     amount = f'{p["amount"]} {p["currency"]}'
     seller = seller_of(inv)
     test = bool(inv['testnet'])

@@ -550,6 +550,26 @@ EN = [
 EN += [('Starlify Pay: приём оплат', 'Starlify Pay: accept payments'), ('счета и API для приёма платежей', 'invoices and a payments API'), ('Приём платежей и API', 'Payments and API'), ('Принимай GRAM, USDT и токены в своём боте или на сайте. Деньги приходят прямо на твой кошелёк, комиссия 0,1%.', 'Accept GRAM, USDT and tokens in your bot or website. Money goes straight to your wallet, 0.1% fee.'), ('Сначала привяжи кошелёк: на него будут приходить оплаты.', 'Link a wallet first: payments will arrive there.'), ('API-ключ: ', 'API key: '), ('ещё не создан', 'not created yet'), ('создан', 'created'), ('Вебхук сохранён', 'Webhook saved'), ('Вебхук убран', 'Webhook removed'), ('Вебхук', 'Webhook'), ('не задан', 'not set'), ('Счетов оплачено', 'Invoices paid'), ('ждут оплаты', 'awaiting payment'), ('Выставить счёт', 'Create invoice'), ('Новый ключ', 'New key'), ('Создать ключ', 'Create key'), ('Сменить кошелёк', 'Change wallet'), ('Документация', 'Docs'), ('Пришли сумму, валюту и описание. Примеры:', 'Send amount, currency and description. Examples:'), ('за кофе', 'for coffee'), ('подписка', 'subscription'), ('Старый ключ перестанет работать. Создать новый?', 'The old key will stop working. Create a new one?'), ('Да, создать', 'Yes, create'), ('Сохрани его сейчас: повторно не покажу. Никому не передавай и не вставляй в код сайта, только на сервер.', 'Save it now: it will not be shown again. Keep it on your server only.'), ('После копирования удали это сообщение.', 'Delete this message after copying.'), ('API-ключ', 'API key'), ('Пришли https-адрес для уведомлений об оплате или «-», чтобы убрать.', 'Send an https URL for payment notifications, or «-» to remove.'), ('Секрет для проверки подписи:', 'Signature secret:'), ('На какой кошелёк принимать оплаты? Уже выставленные счета не изменятся.', 'Which wallet should receive payments? Existing invoices will not change.'), ('Нужен открытый адрес, который начинается с https://', 'A public https:// URL is required'), ('Счёт не найден', 'Invoice not found'), ('Счёт оплачен', 'Invoice paid'), ('Счёт на', 'Invoice for'), ('Действует 24 часа. Перешли ссылку покупателю:', 'Valid for 24 hours. Send this link to the buyer:'), ('Открыть страницу оплаты', 'Open payment page'), ('Статус: ', 'Status: '), ('ждёт оплаты', 'awaiting payment'), ('оплачен', 'paid'), ('просрочен', 'expired'), ('Оплатить', 'Pay'), ('Не получилось', 'Failed'), ('Пример:', 'Example:')]
 EN += [('Оплатить из Starlify', 'Pay with Starlify'), ('Другим кошельком', 'Other wallet')]
 EN += [('Тестовый ключ', 'Test key'), ('Тестовый счёт', 'Test invoice')]
+EN += [
+ ('У каждого проекта свои ключи, вебхук, счета и команда.', 'Each project has its own keys, webhook, invoices and team.'), ('Пока ни одного.', 'None yet.'),
+ ('Новый проект', 'New project'), ('Пришли название проекта.', 'Send the project name.'), ('Проекты', 'Projects'), ('Твоя роль: ', 'Your role: '),
+ ('Кошелёк для оплат: ', 'Payment wallet: '), ('Счетов оплачено: ', 'Invoices paid: '), ('ждут оплаты: ', 'awaiting payment: '),
+ ('Последние счета', 'Recent invoices'), ('Выйти из проекта', 'Leave project'), ('К проекту', 'Back to project'), ('Тестовый', 'Test'),
+ ('Команда', 'Team'), ('Переименовать', 'Rename'), ('владелец', 'owner'), ('наблюдатель', 'viewer'), ('Наблюдатель', 'Viewer'),
+ ('Админ выставляет счета и может выводить деньги с баланса, наблюдатель только смотрит. Ключи и вебхук видишь только ты.', 'Admins create invoices and can withdraw from the balance, viewers only look. Keys and webhook are visible to you only.'),
+ ('Пока только ты.', 'Only you so far.'), ('Добавить человека', 'Add a person'), ('Какую роль дать?', 'Which role?'), ('Убрать', 'Remove'), ('Админ', 'Admin'), ('админ', 'admin'),
+ ('Пришли новое название.', 'Send the new name.'), ('Пришли @username человека. Он должен хотя бы раз запустить этого бота.', 'Send their @username. They must have started this bot at least once.'),
+ ('Доступно: ', 'Available: '), ('В копилку', 'To savings'), ('Из копилки', 'From savings'), ('В копилке: ', 'Savings: '), ('Вывод обрабатывается', 'Withdrawal in progress'),
+ ('Пополнить — отправь GRAM на адрес проекта:', 'To top up, send GRAM to the project address:'), ('Оплаты по счетам идут: ', 'Invoice payments go: '),
+ ('на этот баланс (без комиссии)', 'to this balance (no fee)'), ('на кошелёк проекта', 'to the project wallet'), ('Деньги на балансе хранит сервис.', 'Balance funds are held by the service.'),
+ ('Тестовая сеть: монеты ничего не стоят, бесплатно в @testgiver_ton_bot', 'Testnet: coins are worthless, free at @testgiver_ton_bot'),
+ ('Принимать на кошелёк', 'Receive to wallet'), ('Принимать на баланс', 'Receive to balance'), ('К балансу', 'Back to balance'), ('Баланс', 'Balance'),
+ ('Вывести', 'Withdraw'), ('Выводы', 'Withdrawals'), ('Проверь вывод', 'Check the withdrawal'), ('Списываю: ', 'Debit: '), ('Придёт: ', 'You receive: '),
+ ('Комиссия сети спишется с баланса отдельно.', 'The network fee is taken from the balance separately.'), ('Подтвердить', 'Confirm'),
+ ('Пришли адрес и сумму через пробел. Вместо суммы можно написать «все».', 'Send the address and amount separated by a space. You can write “all” as the amount.'),
+ ('Сколько GRAM отложить в копилку?', 'How much GRAM to put into savings?'), ('Сколько GRAM достать из копилки?', 'How much GRAM to take from savings?'),
+]
+EN += [('Вывод от ', 'Withdrawals from '), (', комиссия сервиса ', ', service fee '), (' и комиссия сети.', ' plus the network fee.')]
 EN.sort(key=lambda p: -len(p[0]))
 
 def en(text):
@@ -774,6 +794,7 @@ def on_message(m):
         send(chat, '⛔ Доступ к боту ограничен.' + (f'\nПричина: {H(banned[1])}' if banned[1] else '')); return
     text = (m.get('text') or '').strip()
     st = pending.get(chat)
+    if text == '/start pay' and not locked(u): pending.pop(chat, None); return send(chat, *pay.scr_pay(u))   # кнопка с сайта
     inv = re.fullmatch(r'/start inv_([0-9a-f]{16})', text)
     if inv: pending.pop(chat, None); return pay.show_invoice(chat, inv.group(1))   # платить можно и без привязки кошелька
     if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
