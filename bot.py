@@ -243,7 +243,7 @@ def tg(method, **params):
     return data
 
 def send(chat, text, kb=None):
-    if lang_of(chat) == 'en': text, kb = en(text), en_kb(kb)
+    text, kb = localize(chat, text, kb)
     p = {'chat_id': chat, 'text': text, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
     if kb: p['reply_markup'] = {'inline_keyboard': kb}
     return tg('sendMessage', **p)
@@ -251,8 +251,7 @@ def send(chat, text, kb=None):
 def show(chat, msg_id, text, kb=None):
     """Обновить экран в том же сообщении (если можно), иначе прислать новое"""
     if msg_id:
-        if lang_of(chat) == 'en': ru = (text, kb); text, kb = en(text), en_kb(kb)
-        else: ru = (text, kb)
+        ru = (text, kb); text, kb = localize(chat, text, kb)
         p = {'chat_id': chat, 'message_id': msg_id, 'text': text, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
         if kb: p['reply_markup'] = {'inline_keyboard': kb}
         r = tg('editMessageText', **p)
@@ -330,12 +329,12 @@ def scr_price():
     return text, [[B('🔄 Обновить', 'm:price'), B('‹ Назад', 'm:home')]]
 
 def convert(text):
-    m = re.match(r'^([0-9]+[.,]?[0-9]*)\s*(ton|тон|usd|\$|долл\w*|uah|грн|₴)\.?$', (text or '').strip(), re.I)
+    m = re.match(r'^([0-9]+[.,]?[0-9]*)\s*(ton|тон|gram|грам|usd|\$|долл\w*|uah|грн|₴)\.?$', (text or '').strip(), re.I)
     if not m: return None
     val = float(m.group(1).replace(',', '.')); unit = m.group(2).lower()
     r = ton_rates(); up = r['usd']; hp = r['uah']
     if not up or val <= 0: return None
-    if unit in ('ton', 'тон'):
+    if unit in ('ton', 'тон', 'gram', 'грам'):
         out = f'{fmt(val)} TON ≈ <b>${fmt(val * up, 2)}</b>' + (f' ≈ {fmt(val * hp, 2)} ₴' if hp else '')
     elif unit in ('uah', 'грн', '₴'):
         if not hp: return None
@@ -415,7 +414,7 @@ def qr_png(data):
     return buf.getvalue()
 
 def send_photo(chat, png, caption, kb=None):
-    if lang_of(chat) == 'en': caption, kb = en(caption), en_kb(kb)
+    caption, kb = localize(chat, caption, kb)
     p = {'chat_id': chat, 'caption': caption, 'parse_mode': 'HTML'}
     if kb: p['reply_markup'] = json.dumps({'inline_keyboard': kb})
     if DRY_RUN: log('[DRY] sendPhoto', caption[:200]); return {'ok': True}
@@ -530,6 +529,15 @@ def en_kb(kb):
 def lang_of(tg_id):
     r = db.one('SELECT lang FROM users WHERE tg_id=?', (tg_id,))
     return (r[0] if r else None) or 'ru'
+
+# монета называется Gram (с июня 2026), сеть по-прежнему TON; текст в «кавычках» (комментарии) не трогаем
+def gram(text):
+    parts = re.split(r'(«[^»]*»)', text)
+    return ''.join(p if p.startswith('«') else re.sub(r'(?<!сети )(?<!network )\bTON\b(?!\s?Connect| network|-|\.[a-z])', 'GRAM', p) for p in parts)
+
+def localize(chat, text, kb):
+    if lang_of(chat) == 'en': text, kb = en(text), en_kb(kb)
+    return gram(text), [[dict(b, text=gram(b['text'])) for b in row] for row in kb] if kb else kb
 
 def admin_ids():
     if not ADMINS: return []
@@ -1060,11 +1068,11 @@ def setup_telegram():
     log('webhook:', r.get('ok'), r.get('description', ''))
     tg('setChatMenuButton', menu_button={'type': 'web_app', 'text': 'Кошелёк', 'web_app': {'url': WALLET_URL}})
     tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'balance', 'description': 'Баланс'},
-                                  {'command': 'price', 'description': 'Курс TON'}, {'command': 'list', 'description': 'Мои адреса'},
+                                  {'command': 'price', 'description': 'Курс GRAM'}, {'command': 'list', 'description': 'Мои адреса'},
                                   {'command': 'download', 'description': 'Скачать кошелёк'},
                                   {'command': 'history', 'description': 'История операций'},
                                   {'command': 'receive', 'description': 'QR-код и адрес'},
-                                  {'command': 'alert', 'description': 'Сигнал о цене TON'},
+                                  {'command': 'alert', 'description': 'Сигнал о цене GRAM'},
                                   {'command': 'help', 'description': 'Помощь'}])
     tg('setMyDescription', description='Официальный бот Starlify Wallet: TON-кошелёк в Telegram, уведомления о поступлениях, курс TON и ссылки на приложения.\n\nСайт: starlify.xyz')
     tg('setMyShortDescription', short_description='TON-кошелёк и уведомления о поступлениях')
