@@ -3,6 +3,7 @@
 Переменные окружения:
   TELEGRAM_BOT_TOKEN  — токен из @BotFather (задаётся в Render вручную)
   DATABASE_URL        — Postgres (на Render); без неё используется локальный SQLite
+  PAY_DATABASE_URL    — отдельный Postgres для Starlify Pay (необязательно)
   ADMIN_USERNAMES     — логины админов через запятую, без @ (например: vexelele)
   WALLET_URL          — адрес кошелька Starlify (Mini App)
   TONAPI_KEY          — необязательно: ключ TonAPI, снимает лимит 1 запрос/сек
@@ -73,6 +74,9 @@ class DB:
     def run(self, sql, args=(), fetch=False):
         if self.pg: sql = sql.replace('?', '%s')
         with self.lock:
+            if self.pg and self.conn.closed:       # Neon закрывает простаивающие соединения
+                import psycopg2
+                self.conn = psycopg2.connect(getattr(self, 'url', DB_URL)); self.conn.autocommit = True
             cur = self.conn.cursor()
             try:
                 cur.execute(sql, args)
@@ -83,6 +87,17 @@ class DB:
 
     def one(self, sql, args=()):
         r = self.run(sql, args, fetch=True); return r[0] if r else None
+
+def open_db(url):
+    """Отдельная база без таблиц бота (для Starlify Pay)."""
+    d = DB.__new__(DB)
+    d.pg = url.startswith('postgres'); d.lock = threading.Lock(); d.url = url
+    if d.pg:
+        import psycopg2
+        d.conn = psycopg2.connect(url); d.conn.autocommit = True
+    else:
+        d.conn = sqlite3.connect(url, check_same_thread=False)
+    return d
 
 db = None
 
@@ -767,7 +782,7 @@ def on_message(m):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
         if st['t'].startswith('pay_'):
-            pending.pop(chat, None); return pay.on_input(u, chat, st['t'], text)
+            pending.pop(chat, None); return pay.on_input(u, chat, st['t'], text, st)
         if st['t'] == 'req':
             pending.pop(chat, None); return payment_request(u, chat, st['raw'], text)
         if st['t'] == 'alert':
