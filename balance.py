@@ -19,6 +19,9 @@ NANO = 10 ** 9
 MIN_WITHDRAW = NANO // 10          # 0.1 GRAM
 FEE_PERCENT = 1                    # комиссия сервиса с вывода
 GAS = 10_000_000                   # комиссия сети за вывод, списывается с проекта: 0.01 GRAM
+# лимит меняется только на сервере: из Telegram его не поднять даже с угнанным аккаунтом
+try: DAILY_LIMIT = max(0, int(float(os.environ.get('PAY_DAILY_LIMIT', '').strip() or 50) * NANO))
+except ValueError: DAILY_LIMIT = 50 * NANO
 TTL = 120                          # столько секунд сеть может принять подписанный вывод
 WALLET_ID = 698983191
 ACTS = ('bal', 'wd', 'wdok', 'jarin', 'jarout', 'mode', 'wds')
@@ -202,17 +205,25 @@ def quote(pid, amount):
     amount = free if amount is None else amount
     if amount < MIN_WITHDRAW: raise pay.PayError(f'Минимальный вывод {fmt(MIN_WITHDRAW)} GRAM, доступно {fmt(max(free, 0))}')
     if amount > free: raise pay.PayError(f'Доступно {fmt(max(free, 0))} GRAM (с учётом комиссии сети {fmt(GAS)})')
+    check_limit(pid, amount)
     fee = amount * FEE_PERCENT // 100
     return amount, amount - fee, fee
+
+def spent_today(pid):
+    """Всё, что проект вывел или выводит за последние 24 часа. Неудачные выводы не считаются."""
+    return int(pay.D.one("SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE project=? AND net=? AND status!='failed' AND created>?",
+                         (pid, NET, pay.C.now() - 86400))[0])
+
+def check_limit(pid, amount):
+    left = DAILY_LIMIT - spent_today(pid)
+    if amount > left: raise pay.PayError(f'Дневной лимит вывода {fmt(DAILY_LIMIT)} GRAM, сегодня можно ещё {fmt(max(left, 0))}')
 
 def _cancel(wid, pid, amount):
     credit(f'refund:{wid}', pid, amount + GAS)
     pay.D.run("UPDATE withdrawals SET status='failed', active=NULL WHERE id=?", (wid,))
 
 def _alert_admins(text):
-    rows = pay.C.db.run('SELECT tg_id, username, first_name FROM users WHERE username IS NOT NULL', fetch=True)
-    for tg_id, username, _ in rows:
-        if pay.C.is_admin({'username': username}): pay.C.send(tg_id, text)
+    for tg_id in pay.C.admin_ids(): pay.C.send(tg_id, text)
 
 def withdraw(pid, by_id, dest, amount):
     with _lock:
@@ -247,6 +258,12 @@ def withdraw(pid, by_id, dest, amount):
     try: broadcast(cell)
     # неизвестно, дошло ли сообщение: оставляем вывод ожидающим, check() разберётся по сети
     except Exception as e: pay.C.log('withdraw broadcast', wid, repr(e))
+    # владелец и админы сервиса узнают о выводе сразу, а не после подтверждения сети
+    note = (f'🔔 Запрошен вывод{" (тест)" if TEST else ""}\n«{pay.H(p["name"])}»: {fmt(amount)} GRAM\nНа адрес <code>{show_address(dest)}</code>\n'
+            f'Запросил: {pay.H(pay.seller_name(by_id) or str(by_id))}\nЕсли это не ты, сразу заверши чужие сеансы Telegram.')
+    try:
+        for who in {p['owner'], *pay.C.admin_ids()}: pay.C.send(who, note)
+    except Exception as e: pay.C.log('withdraw notify', wid, repr(e))
     return wid
 
 def check():

@@ -4,7 +4,9 @@
   TELEGRAM_BOT_TOKEN  — токен из @BotFather (задаётся в Render вручную)
   DATABASE_URL        — Postgres (на Render); без неё используется локальный SQLite
   PAY_DATABASE_URL    — отдельный Postgres для Starlify Pay (необязательно)
-  ADMIN_USERNAMES     — логины админов через запятую, без @ (например: vexelele)
+  ADMIN_USERNAMES     — логины админов через запятую, без @ (закрепляются за ID при первом запуске)
+  ADMIN_IDS           — числовые Telegram ID админов (необязательно, надёжнее имён)
+  PAY_DAILY_LIMIT     — сколько GRAM проект может вывести за сутки (по умолчанию 50)
   WALLET_URL          — адрес кошелька Starlify (Mini App)
   TONAPI_KEY          — необязательно: ключ TonAPI, снимает лимит 1 запрос/сек
   RENDER_EXTERNAL_URL — подставляет Render; нужен для вебхука Telegram
@@ -19,6 +21,7 @@ import requests
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
 DB_URL = os.environ.get('DATABASE_URL', '').strip()
 ADMINS = {u.strip().lstrip('@').lower() for u in os.environ.get('ADMIN_USERNAMES', '').split(',') if u.strip()}
+ADMIN_IDS = {int(x) for x in os.environ.get('ADMIN_IDS', '').replace(' ', '').split(',') if x.isdigit()}   # если задан, имена не учитываются
 WALLET_URL = os.environ.get('WALLET_URL', 'https://vexelele-wallet.onrender.com/')
 TONAPI_KEY = os.environ.get('TONAPI_KEY', '').strip()
 PUBLIC_URL = os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
@@ -51,6 +54,7 @@ class DB:
                     joined BIGINT, last_seen BIGINT, banned INTEGER DEFAULT 0, ban_reason TEXT)""")
         self.run(f"""CREATE TABLE IF NOT EXISTS addrs (id {auto} PRIMARY KEY, tg_id BIGINT, raw TEXT, last_lt BIGINT DEFAULT 0,
                     UNIQUE (tg_id, raw))""")
+        self.run("""CREATE TABLE IF NOT EXISTS admin_ids (username TEXT PRIMARY KEY, tg_id BIGINT)""")
         self.run("""CREATE TABLE IF NOT EXISTS banned_addrs (raw TEXT PRIMARY KEY, reason TEXT, at BIGINT)""")
         self.run("""CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, notifications INTEGER DEFAULT 0)""")
         self.run(f"""CREATE TABLE IF NOT EXISTS alerts (id {auto} PRIMARY KEY, tg_id BIGINT, price REAL, above INTEGER)""")
@@ -279,7 +283,30 @@ def show(chat, msg_id, text, kb=None):
 
 def B(text, data): return {'text': text, 'callback_data': data}
 WALLET = {'text': '💼 Открыть кошелёк', 'web_app': {'url': WALLET_URL}, 'style': 'primary'}
-def is_admin(u): return (u.get('username') or '').lower() in ADMINS
+def is_admin(u):
+    """Админ — это числовой Telegram ID. Имя из ADMIN_USERNAMES только один раз закрепляет за собой ID:
+    кто позже займёт освободившийся @username, админом не станет."""
+    uid = u.get('id')
+    if not uid: return False
+    if ADMIN_IDS: return uid in ADMIN_IDS
+    name = (u.get('username') or '').lower()
+    bound = dict(db.run('SELECT username, tg_id FROM admin_ids', fetch=True))
+    if name in ADMINS and name not in bound:
+        try: db.run('INSERT INTO admin_ids (username, tg_id) VALUES (?,?)', (name, uid)); bound[name] = uid
+        except Exception: return False
+    return any(bound[n] == uid for n in ADMINS if n in bound)
+
+def admin_ids():
+    if ADMIN_IDS: return sorted(ADMIN_IDS)
+    bind_admins()
+    bound = dict(db.run('SELECT username, tg_id FROM admin_ids', fetch=True))
+    return sorted({bound[n] for n in ADMINS if n in bound})
+
+def bind_admins():
+    """При запуске закрепляет админов за теми, кто пользовался ботом под этим именем раньше всех."""
+    for name in ADMINS:
+        r = db.one('SELECT tg_id FROM users WHERE lower(username)=? ORDER BY joined LIMIT 1', (name,))
+        if r: is_admin({'id': r[0], 'username': name})
 
 # ================================================================ пользователи
 def touch_user(u):
@@ -708,11 +735,6 @@ def enter(tg_id, raw, mainnet=True):
         if first: db.run('UPDATE users SET entered=1 WHERE tg_id=?', (tg_id,))
     linked = auto_link(tg_id, raw) if mainnet else False
     if first and not linked: show_home({'id': tg_id}, tg_id)
-
-def admin_ids():
-    if not ADMINS: return []
-    rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
-    return [r[0] for r in rows]
 
 def feedback_send(u, chat, text):
     who = (u.get('first_name') or '—') + (f' @{u["username"]}' if u.get('username') else '')
@@ -1280,6 +1302,7 @@ def main():
     global db
     db = DB()
     pay.init(sys.modules[__name__])
+    bind_admins()
     log('db:', 'postgres' if db.pg else 'sqlite (временная, задай DATABASE_URL)', '| admins:', ', '.join(ADMINS) or '—')
     if TOKEN and PUBLIC_URL and not DRY_RUN: setup_telegram()
     elif not TOKEN: log('TELEGRAM_BOT_TOKEN не задан: бот ждёт токен (задай его в настройках Render)')
