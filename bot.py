@@ -53,6 +53,8 @@ class DB:
         self.run("""CREATE TABLE IF NOT EXISTS banned_addrs (raw TEXT PRIMARY KEY, reason TEXT, at BIGINT)""")
         self.run("""CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, notifications INTEGER DEFAULT 0)""")
         self.run(f"""CREATE TABLE IF NOT EXISTS alerts (id {auto} PRIMARY KEY, tg_id BIGINT, price REAL, above INTEGER)""")
+        # адреса, которые человек сам удалил: из Mini App их заново не привязываем
+        self.run("""CREATE TABLE IF NOT EXISTS unlinked (tg_id BIGINT, raw TEXT, UNIQUE (tg_id, raw))""")
         # кошельки, которые открывали Starlify Wallet (отмечаются при каждом открытии)
         self.run("""CREATE TABLE IF NOT EXISTS wallets (raw TEXT PRIMARY KEY, net TEXT, ver TEXT, src TEXT, tg_id BIGINT,
                     first_seen BIGINT, last_seen BIGINT, opens INTEGER DEFAULT 0)""")
@@ -297,7 +299,7 @@ def scr_home(u):
     text = (f'<b>Starlify Wallet</b>\n\n'
             f'TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.\n\n'
             + (f'Слежу за {len(a)} {"адресом" if len(a) == 1 else "адресами"} и пишу о каждом поступлении 🔔' if a else
-               'Привяжи адрес кошелька, и я буду писать о каждом поступлении 🔔'))
+               'Открой кошелёк кнопкой ниже: адрес подключится сам, и я буду писать о каждом поступлении 🔔'))
     kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📈 Курс TON', 'm:price')],
           [B('📋 Мои адреса', 'm:addrs'), B('🧾 История', 'm:hist')],
           [B('🎯 Сигнал о цене', 'm:alerts'), B('⚙️ Уведомления', 'm:set')],
@@ -460,6 +462,12 @@ def outgoing_from_event(ev, raw):
 
 # ---------------------------------------------------------------- английский язык
 EN = [
+ ('Открой кошелёк кнопкой ниже: адрес подключится сам, и я буду писать о каждом поступлении', 'Open the wallet with the button below: it connects by itself and I will report every incoming transfer'),
+ ('— кошелёк из Telegram подключается сам; другой адрес просто пришли сообщением', '— the Telegram wallet connects by itself; send any other address as a message'),
+ ('Открой кошелёк или пришли его адрес', 'Open the wallet or send its address'),
+ ('Открой кошелёк, и он подключится сам. Или пришли любой адрес сообщением.', 'Open the wallet and it will connect by itself. Or send any address.'),
+ ('Баланс, история и уведомления уже работают, ничего привязывать не нужно', 'Balance, history and notifications already work, nothing to link'),
+ ('Кошелёк подключён', 'Wallet connected'),
  ('TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.', 'A TON wallet right in Telegram: TON, USDT, NFT, swaps and site connections.'),
  ('Привяжи адрес кошелька, и я буду писать о каждом поступлении', 'Link a wallet address and I will notify you about every incoming transfer'),
  ('и пишу о каждом поступлении', 'and report every incoming transfer'), ('Слежу за', 'Watching'), ('адресами', 'addresses'), ('адресом', 'address'),
@@ -486,7 +494,7 @@ EN = [
  ('Разработчик пока недоступен, попробуй позже.', 'The developer is unavailable, try later.'),
  ('Напиши сообщение — оно уйдёт разработчику (вопрос, идея или проблема).', 'Write a message to the developer (question, idea or problem).'),
  ('Адресов пока нет.', 'No addresses yet.'), ('Нажми «Привязать адрес» или просто пришли адрес кошелька сообщением.', 'Tap “Link address” or just send a wallet address.'),
- ('Сначала привяжи адрес кошелька', 'Link a wallet address first'), ('Привязать адрес', 'Link address'), ('Привязать ещё', 'Link another'),
+ ('Открой кошелёк или пришли его адрес', 'Link a wallet address first'), ('Привязать адрес', 'Link address'), ('Привязать ещё', 'Link another'),
  ('Не удалось получить баланс, попробуй через минуту', 'Could not get the balance, try again in a minute'), ('Итого:', 'Total:'),
  ('Загружаю баланс…', 'Loading balance…'), ('Загружаю историю…', 'Loading history…'), ('Адрес удалён', 'Address removed'),
  ('Пришли адрес TON-кошелька одним сообщением', 'Send a TON wallet address in one message'),
@@ -500,7 +508,7 @@ EN = [
  ('Выключить', 'Turn off'), ('Включить', 'Turn on'), ('Порог:', 'Threshold:'), ('Скам: показывать', 'Scam: show'), ('Скам: скрывать', 'Scam: hide'),
  ('от 0,01 TON', 'from 0.01 TON'), ('от 0,1 TON', 'from 0.1 TON'), ('от 1 TON', 'from 1 TON'),
  ('— Starlify Wallet прямо в Telegram (кнопка «Кошелёк» внизу тоже его открывает)', '— Starlify Wallet inside Telegram (the menu button opens it too)'),
- ('— пришли адрес TON-кошелька, и я буду писать о каждом поступлении', '— send a TON address and I will report incoming transfers'),
+ ('— кошелёк из Telegram подключается сам; другой адрес просто пришли сообщением', '— send a TON address and I will report incoming transfers'),
  ('— TON и токены на привязанных адресах', '— TON and tokens on linked addresses'),
  ('— цена в $ и ₴; напиши «10 ton» или «50 usd» для пересчёта', '— price in $ and ₴; type “10 ton” or “50 usd” to convert'),
  ('— включить, выключить, порог мелких сумм, скам', '— on, off, threshold, scam, outgoing'),
@@ -614,6 +622,25 @@ def show_price(chat, mid=None, days=1):
     except Exception as e: log('chart error', repr(e))
     return show(chat, mid, t, kb)
 
+# ---------------------------------------------------------------- вход через Mini App
+_link_lock = threading.Lock()
+
+def auto_link(tg_id, raw):
+    """Кошелёк открыт в Telegram (подпись initData проверена): привязываем адрес без вопросов"""
+    with _link_lock:
+        a = [r for _, r in user_addrs(tg_id)]
+        if raw in a or len(a) >= MAX_ADDRS: return False
+        if db.one('SELECT raw FROM unlinked WHERE tg_id=? AND raw=?', (tg_id, raw)): return False
+        if db.one('SELECT banned FROM users WHERE tg_id=? AND banned=1', (tg_id,)): return False
+        # временная отметка «сейчас»: старые переводы не присылаются, пока не узнаем точную
+        db.run('INSERT INTO addrs (tg_id, raw, last_lt) VALUES (?,?,?)', (tg_id, raw, 2 ** 62))
+    try: lt = latest_lt(raw)
+    except Exception: lt = 0
+    db.run('UPDATE addrs SET last_lt=? WHERE tg_id=? AND raw=?', (lt, tg_id, raw))
+    send(tg_id, f'✅ Кошелёк подключён\n<code>{friendly(raw)}</code>\n\nБаланс, история и уведомления уже работают, ничего привязывать не нужно',
+         [[B('💰 Баланс', 'm:bal'), B('🧾 История', 'm:hist')], [B('‹ В меню', 'm:home')]])
+    return True
+
 def admin_ids():
     if not ADMINS: return []
     rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
@@ -628,7 +655,7 @@ def feedback_send(u, chat, text):
 
 def scr_addrs(u):
     a = user_addrs(u['id'])
-    if not a: return 'Адресов пока нет.\n\nНажми «Привязать адрес» или просто пришли адрес кошелька сообщением.', [[dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
+    if not a: return 'Адресов пока нет.\n\nОткрой кошелёк, и он подключится сам. Или пришли любой адрес сообщением.', [[WALLET], [dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
     text = '<b>Мои адреса</b>\n\n' + '\n'.join(f'{i + 1}. <code>{friendly(r)}</code>' for i, (_, r) in enumerate(a))
     kb = [[B(f'💰 {i + 1}. {short(friendly(r))}', f'a:bal:{aid}'), dict(B('🗑', f'a:del:{aid}'), style='danger')] for i, (aid, r) in enumerate(a)]
     if len(a) < MAX_ADDRS: kb.append([dict(B('➕ Привязать ещё', 'm:add'), style='success')])
@@ -645,7 +672,7 @@ def balance_text(raw):
 def scr_balance(u, aid=None):
     a = user_addrs(u['id'])
     if aid: a = [x for x in a if str(x[0]) == str(aid)]
-    if not a: return 'Сначала привяжи адрес кошелька', [[dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
+    if not a: return 'Открой кошелёк или пришли его адрес', [[dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
     try: body = '\n\n'.join(balance_text(r) for _, r in a)
     except Exception: body = 'Не удалось получить баланс, попробуй через минуту'
     return '<b>Баланс</b>\n\n' + body, [[WALLET], [B('🔄 Обновить', f'a:bal:{aid}' if aid else 'm:bal'), B('‹ Назад', 'm:home')]]
@@ -667,7 +694,7 @@ def scr_settings(u):
 
 HELP = ('<b>Помощь</b>\n\n'
         '💼 <b>Открыть кошелёк</b> — Starlify Wallet прямо в Telegram (кнопка «Кошелёк» внизу тоже его открывает)\n'
-        '➕ <b>Привязать адрес</b> — пришли адрес TON-кошелька, и я буду писать о каждом поступлении\n'
+        '➕ <b>Привязать адрес</b> — кошелёк из Telegram подключается сам; другой адрес просто пришли сообщением\n'
         '💰 <b>Баланс</b> — TON и токены на привязанных адресах\n'
         '📈 <b>Курс TON</b> — цена в $ и ₴; напиши «10 ton» или «50 usd» для пересчёта\n'
         '⚙️ <b>Уведомления</b> — включить, выключить, порог мелких сумм, скам\n'
@@ -684,6 +711,7 @@ def link_address(u, chat, raw, msg_id=None):
     if len(a) >= MAX_ADDRS: return show(chat, msg_id, f'Можно привязать до {MAX_ADDRS} адресов. Удали лишний в «Мои адреса»', [[B('📋 Мои адреса', 'm:addrs')]])
     try: lt = latest_lt(raw)
     except Exception: lt = 0
+    db.run('DELETE FROM unlinked WHERE tg_id=? AND raw=?', (u['id'], raw))
     db.run('INSERT INTO addrs (tg_id, raw, last_lt) VALUES (?,?,?)', (u['id'], raw, lt))
     send(chat, f'✅ Адрес привязан\n<code>{friendly(raw)}</code>\n\nНапишу, как только на него придут TON или токены 🔔',
          [[WALLET], [B('💰 Баланс', 'm:bal'), B('📋 Мои адреса', 'm:addrs')]])
@@ -788,7 +816,11 @@ def on_callback(cq):
         aid = data.split(':')[2] if data.startswith('a:bal:') and data.split(':')[2] not in ('', 'None') else None
         t, kb = scr_balance(u, aid)
     elif data.startswith('a:del:'):
-        db.run('DELETE FROM addrs WHERE id=? AND tg_id=?', (int(data.split(':')[2]), u['id'])); t, kb = scr_addrs(u); note = 'Адрес удалён'
+        aid = int(data.split(':')[2])
+        gone = db.one('SELECT raw FROM addrs WHERE id=? AND tg_id=?', (aid, u['id']))
+        if gone and not db.one('SELECT raw FROM unlinked WHERE tg_id=? AND raw=?', (u['id'], gone[0])):
+            db.run('INSERT INTO unlinked (tg_id, raw) VALUES (?,?)', (u['id'], gone[0]))
+        db.run('DELETE FROM addrs WHERE id=? AND tg_id=?', (aid, u['id'])); t, kb = scr_addrs(u); note = 'Адрес удалён'
     elif data == 's:notify':
         db.run('UPDATE users SET notify=? WHERE tg_id=?', (0 if settings(u['id'])['notify'] else 1, u['id'])); t, kb = scr_settings(u)
     elif data == 's:scam':
@@ -1128,8 +1160,12 @@ class Handler(BaseHTTPRequestHandler):
             net = 'testnet' if d.get('net') == 'testnet' else 'mainnet'
             ip = (self.headers.get('X-Forwarded-For', '') or self.client_address[0]).split(',')[0].strip()[:45]
             bal = d.get('bal'); bal = round(float(bal), 9) if isinstance(bal, (int, float)) else None
-            try: wallet_seen(raw, net, str(d.get('ver', ''))[:8], str(d.get('src', 'web'))[:8],
-                             tg_user_from_init(str(d.get('init', ''))[:4096]), str(d.get('dev', ''))[:48], ip, bal)
+            tg_user = tg_user_from_init(str(d.get('init', ''))[:4096])
+            try:
+                wallet_seen(raw, net, str(d.get('ver', ''))[:8], str(d.get('src', 'web'))[:8],
+                            tg_user, str(d.get('dev', ''))[:48], ip, bal)
+                if tg_user and tg_user.get('id') and net == 'mainnet':
+                    threading.Thread(target=auto_link, args=(int(tg_user['id']), raw), daemon=True).start()
             except Exception as e: log('wallet_seen error', repr(e))
             return self._json(200, {'banned': is_banned_raw(raw)})
         if not TOKEN or self.path != f'/tg/{WEBHOOK_SECRET}' or self.headers.get('X-Telegram-Bot-Api-Secret-Token') != WEBHOOK_SECRET:
