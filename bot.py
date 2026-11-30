@@ -257,10 +257,11 @@ def show(chat, msg_id, text, kb=None):
         r = tg('editMessageText', **p)
         if r.get('ok') or 'not modified' in str(r.get('description')): return r
         text, kb = ru
+        tg('deleteMessage', chat_id=chat, message_id=msg_id)
     return send(chat, text, kb)
 
 def B(text, data): return {'text': text, 'callback_data': data}
-WALLET = {'text': '💼 Открыть кошелёк', 'web_app': {'url': WALLET_URL}}
+WALLET = {'text': '💼 Открыть кошелёк', 'web_app': {'url': WALLET_URL}, 'style': 'primary'}
 def is_admin(u): return (u.get('username') or '').lower() in ADMINS
 
 # ================================================================ пользователи
@@ -381,7 +382,7 @@ def scr_alerts(u):
     text = '🎯 <b>Сигналы о цене TON</b>\n\n' + (f'Сейчас: <b>${fmt(now_price, 4)}</b>\n\n' if now_price else '')
     text += 'Напишу один раз, когда цена дойдёт до твоей отметки.' if rows else 'Сигналов пока нет.'
     kb = [[B(f'{"📈 выше" if above else "📉 ниже"} ${fmt(p, 4)}  ✕', f'al:del:{i}')] for i, p, above in rows]
-    if len(rows) < MAX_ALERTS: kb.append([B('➕ Новый сигнал', 'al:add')])
+    if len(rows) < MAX_ALERTS: kb.append([dict(B('➕ Новый сигнал', 'al:add'), style='success')])
     kb.append([B('‹ Назад', 'm:home')])
     return text, kb
 
@@ -513,7 +514,7 @@ EN = [
  ('Отправлено с твоего кошелька', 'Sent from your wallet'), ('Если это не ты, срочно переведи деньги на новый кошелёк', 'If it was not you, move your funds to a new wallet now'),
  ('Кошелёк:', 'Wallet:'), ('Транзакция', 'Transaction'), ('кому ', 'to '), ('\nот ', '\nfrom '),
  ('Доступ к боту ограничен.', 'Access to the bot is restricted.'), ('Доступ ограничен', 'Access restricted'), ('Причина:', 'Reason:'),
- ('Исходящие: выключить', 'Outgoing: turn off'), ('Исходящие: включить', 'Outgoing: turn on'), ('Обновить', 'Refresh'), ('Отмена', 'Cancel'), ('В меню', 'Menu'), ('Назад', 'Back'), ('все', 'all'),
+ ('Исходящие: выключить', 'Outgoing: turn off'), ('Исходящие: включить', 'Outgoing: turn on'), ('День', 'Day'), ('Неделя', 'Week'), ('Месяц', 'Month'), ('Обновить', 'Refresh'), ('Отмена', 'Cancel'), ('В меню', 'Menu'), ('Назад', 'Back'), ('все', 'all'),
 ]
 EN.sort(key=lambda p: -len(p[0]))
 
@@ -539,6 +540,80 @@ def localize(chat, text, kb):
     if lang_of(chat) == 'en': text, kb = en(text), en_kb(kb)
     return gram(text), [[dict(b, text=gram(b['text'])) for b in row] for row in kb] if kb else kb
 
+# ---------------------------------------------------------------- картинки: шапка меню и график цены
+BG, INK, MUTE, LINE = (14, 15, 18), (242, 242, 242), (138, 140, 150), (38, 40, 46)
+UP, DOWN = (48, 209, 88), (255, 69, 58)
+LOGO_S = [(465,295),(572,295),(572,335),(469,335),(469,380),(535,380),(572,416),(572,470),(535,505),(428,505),(428,465),(531,465),(531,420),(465,420),(428,384),(428,331)]
+PERIODS = {1: '24h', 7: '7 days', 30: '30 days'}
+
+def _png(im):
+    buf = io.BytesIO(); im.save(buf, 'PNG'); return buf.getvalue()
+
+_banner = None
+def banner_png():
+    global _banner
+    if _banner: return _banner
+    from PIL import Image, ImageDraw, ImageFont
+    k = 3
+    im = Image.new('RGB', (1280 * k, 520 * k), BG); d = ImageDraw.Draw(im)
+    def P(pts): return [(((x - 500) * 0.95 + 640) * k, ((y - 400) * 0.95 + 190) * k) for x, y in pts]
+    d.polygon(P(LOGO_S), fill=INK)
+    d.polygon(P([(584,282),(610,282),(610,308),(584,308)]), fill=MUTE)
+    d.text((640 * k, 375 * k), 'Starlify Wallet', font=ImageFont.load_default(size=76 * k), fill=INK, anchor='mm')
+    d.text((640 * k, 450 * k), 'starlify.xyz', font=ImageFont.load_default(size=34 * k), fill=MUTE, anchor='mm')
+    _banner = _png(im.resize((1280, 520), Image.LANCZOS)); return _banner
+
+_charts = {}
+def chart_points(days):
+    c = _charts.get(days)
+    if c and time.time() - c[0] < 300: return c[1]
+    end = now()
+    pts = tonapi(f'/v2/rates/chart?token=ton&currency=usd&start_date={end - days * 86400}&end_date={end}&points_count=120')['points']
+    pts = sorted((int(t), float(p)) for t, p in pts)
+    _charts[days] = (time.time(), pts); return pts
+
+def chart_png(pts, days):
+    from PIL import Image, ImageDraw, ImageFont
+    k = 2; W, H_ = 1280, 720
+    im = Image.new('RGB', (W * k, H_ * k), BG); d = ImageDraw.Draw(im)
+    F = lambda n: ImageFont.load_default(size=n * k)
+    prices = [p for _, p in pts]; lo, hi = min(prices), max(prices); span = (hi - lo) or hi * 0.01 or 1
+    change = (prices[-1] / prices[0] - 1) * 100 if prices[0] else 0
+    color = UP if change >= 0 else DOWN
+    d.text((60 * k, 50 * k), 'GRAM / USD', font=F(32), fill=MUTE)
+    d.text((60 * k, 100 * k), f'${prices[-1]:,.4f}', font=F(76), fill=INK)
+    d.text(((W - 60) * k, 60 * k), f'{change:+.2f}%', font=F(48), fill=color, anchor='ra')
+    d.text(((W - 60) * k, 125 * k), PERIODS[days], font=F(30), fill=MUTE, anchor='ra')
+    x0, x1, y0, y1 = 60, 1110, 240, 650
+    for i in range(3):
+        y = y0 + (y1 - y0) * i / 2
+        d.line([(x0 * k, y * k), (x1 * k, y * k)], fill=LINE, width=k)
+        d.text(((x1 + 20) * k, y * k), f'{hi - span * i / 2:.3f}', font=F(24), fill=MUTE, anchor='lm')
+    t0, t1 = pts[0][0], pts[-1][0]
+    xy = [((x0 + (x1 - x0) * (t - t0) / ((t1 - t0) or 1)) * k, (y1 - (y1 - y0) * (p - lo) / span) * k) for t, p in pts]
+    d.line(xy, fill=color, width=4 * k, joint='curve')
+    r = 7 * k; x, y = xy[-1]; d.ellipse([x - r, y - r, x + r, y + r], fill=color)
+    return _png(im.resize((W, H_), Image.LANCZOS))
+
+def drop(chat, mid):
+    if mid: tg('deleteMessage', chat_id=chat, message_id=mid)
+
+def show_home(u, chat, mid=None):
+    t, kb = scr_home(u)
+    try:
+        if send_photo(chat, banner_png(), t, kb).get('ok'): return drop(chat, mid)
+    except Exception as e: log('banner error', repr(e))
+    return show(chat, mid, t, kb)
+
+def show_price(chat, mid=None, days=1):
+    t, kb = scr_price()
+    kb = [[B(('• ' if d == days else '') + n, f'c:{d}') for d, n in ((1, 'День'), (7, 'Неделя'), (30, 'Месяц'))]] + kb
+    try:
+        pts = chart_points(days)
+        if len(pts) > 1 and send_photo(chat, chart_png(pts, days), t, kb).get('ok'): return drop(chat, mid)
+    except Exception as e: log('chart error', repr(e))
+    return show(chat, mid, t, kb)
+
 def admin_ids():
     if not ADMINS: return []
     rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
@@ -553,10 +628,10 @@ def feedback_send(u, chat, text):
 
 def scr_addrs(u):
     a = user_addrs(u['id'])
-    if not a: return 'Адресов пока нет.\n\nНажми «Привязать адрес» или просто пришли адрес кошелька сообщением.', [[B('➕ Привязать адрес', 'm:add')], [B('‹ Назад', 'm:home')]]
+    if not a: return 'Адресов пока нет.\n\nНажми «Привязать адрес» или просто пришли адрес кошелька сообщением.', [[dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
     text = '<b>Мои адреса</b>\n\n' + '\n'.join(f'{i + 1}. <code>{friendly(r)}</code>' for i, (_, r) in enumerate(a))
-    kb = [[B(f'💰 {i + 1}. {short(friendly(r))}', f'a:bal:{aid}'), B('🗑', f'a:del:{aid}')] for i, (aid, r) in enumerate(a)]
-    if len(a) < MAX_ADDRS: kb.append([B('➕ Привязать ещё', 'm:add')])
+    kb = [[B(f'💰 {i + 1}. {short(friendly(r))}', f'a:bal:{aid}'), dict(B('🗑', f'a:del:{aid}'), style='danger')] for i, (aid, r) in enumerate(a)]
+    if len(a) < MAX_ADDRS: kb.append([dict(B('➕ Привязать ещё', 'm:add'), style='success')])
     kb.append([B('‹ Назад', 'm:home')])
     return text, kb
 
@@ -570,7 +645,7 @@ def balance_text(raw):
 def scr_balance(u, aid=None):
     a = user_addrs(u['id'])
     if aid: a = [x for x in a if str(x[0]) == str(aid)]
-    if not a: return 'Сначала привяжи адрес кошелька', [[B('➕ Привязать адрес', 'm:add')], [B('‹ Назад', 'm:home')]]
+    if not a: return 'Сначала привяжи адрес кошелька', [[dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
     try: body = '\n\n'.join(balance_text(r) for _, r in a)
     except Exception: body = 'Не удалось получить баланс, попробуй через минуту'
     return '<b>Баланс</b>\n\n' + body, [[WALLET], [B('🔄 Обновить', f'a:bal:{aid}' if aid else 'm:bal'), B('‹ Назад', 'm:home')]]
@@ -635,10 +710,9 @@ def on_message(m):
             return link_address(u, chat, raw) if raw else send(chat, 'Это не адрес TON. Он начинается с UQ или EQ и состоит из 48 символов', [[B('‹ В меню', 'm:home')]])
     pending.pop(chat, None)
     cmd = text.split()[0].lower() if text else ''
-    if cmd in ('/start', '/menu'):
-        t, kb = scr_home(u); return send(chat, t, kb)
+    if cmd in ('/start', '/menu'): return show_home(u, chat)
     if cmd == '/help': return send(chat, HELP, [[B('‹ В меню', 'm:home')]])
-    if cmd == '/price': t, kb = scr_price(); return send(chat, t, kb)
+    if cmd == '/price': return show_price(chat)
     if cmd == '/history': t, kb = scr_history(u); return send(chat, t, kb)
     if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
     if cmd == '/receive': return receive(u, chat)
@@ -666,6 +740,12 @@ def on_callback(cq):
         if admin: admin_callback(chat, mid, u, data)
         return
     note = None
+    if data in ('m:home', 'm:price') or data.startswith('c:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'])
+        pending.pop(chat, None)
+        if data == 'm:home': return show_home(u, chat, mid)
+        days = int(data[2:]) if data[2:] in ('1', '7', '30') and data.startswith('c:') else 1
+        return show_price(chat, mid, days)
     if data == 'm:home': t, kb = scr_home(u)
     elif data == 'm:addrs': t, kb = scr_addrs(u)
     elif data == 'm:help': t, kb = HELP, [[B('‹ В меню', 'm:home')]]
