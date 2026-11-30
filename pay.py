@@ -29,6 +29,9 @@ def init(core):
                 decimals INTEGER, units TEXT, description TEXT, payload TEXT, success_url TEXT, status TEXT, created BIGINT,
                 expires BIGINT, paid_at BIGINT, payer TEXT, tx TEXT, hook_state INTEGER DEFAULT 0, hook_tries INTEGER DEFAULT 0,
                 hook_next BIGINT DEFAULT 0)""")
+    for table, col in (('merchants', 'test_hash TEXT'), ('invoices', 'testnet INTEGER DEFAULT 0')):
+        try: C.db.run(f'ALTER TABLE {table} ADD COLUMN {col}')
+        except Exception: pass      # колонка уже есть
 
 # ---------------------------------------------------------------- суммы и валюты
 def asset_info(currency):
@@ -64,7 +67,7 @@ def fee_units(units, asset):
     return f
 
 # ---------------------------------------------------------------- счета
-COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx'
+COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx, testnet'
 def _row(r): return dict(zip(COLS.replace(' ', '').split(','), r)) if r else None
 def get_invoice(iid): return _row(C.db.one(f'SELECT {COLS} FROM invoices WHERE id=?', (str(iid),)))
 def page_url(iid): return f'{PAY_URL}/pay/i/{iid}'
@@ -72,7 +75,7 @@ def comment(iid): return 'SP-' + iid
 
 def public(inv):
     u = int(inv['units']); d = inv['decimals']
-    return {'invoice_id': inv['id'], 'status': inv['status'], 'amount': human(u, d), 'currency': inv['symbol'],
+    return {'testnet': bool(inv['testnet']), 'invoice_id': inv['id'], 'status': inv['status'], 'amount': human(u, d), 'currency': inv['symbol'],
             'token_address': None if inv['asset'] == 'TON' else C.friendly(inv['asset']),
             'fee': human(fee_units(u, inv['asset']), d), 'description': inv['description'] or '', 'payload': inv['payload'] or '',
             'created_at': inv['created'], 'expires_at': inv['expires'], 'paid_at': inv['paid_at'],
@@ -80,8 +83,8 @@ def public(inv):
             'pay_url': page_url(inv['id']), 'bot_url': f'https://t.me/{BOT_NAME}?start=inv_{inv["id"]}'}
 
 def merchant(tg_id):
-    r = C.db.one('SELECT tg_id, key_hash, wallet, webhook, secret FROM merchants WHERE tg_id=?', (tg_id,))
-    return dict(zip(('tg_id', 'key_hash', 'wallet', 'webhook', 'secret'), r)) if r else None
+    r = C.db.one('SELECT tg_id, key_hash, wallet, webhook, secret, test_hash FROM merchants WHERE tg_id=?', (tg_id,))
+    return dict(zip(('tg_id', 'key_hash', 'wallet', 'webhook', 'secret', 'test_hash'), r)) if r else None
 
 def ensure_merchant(tg_id):
     m = merchant(tg_id)
@@ -92,22 +95,27 @@ def ensure_merchant(tg_id):
              (tg_id, '', a[0][1], '', secrets.token_hex(24), C.now()))
     return merchant(tg_id)
 
-def new_key(tg_id):
-    key = f'SP_{tg_id}:{secrets.token_urlsafe(30)}'
-    C.db.run('UPDATE merchants SET key_hash=? WHERE tg_id=?', (hashlib.sha256(key.encode()).hexdigest(), tg_id))
+def new_key(tg_id, test=False):
+    key = f'{"SPT" if test else "SP"}_{tg_id}:{secrets.token_urlsafe(30)}'
+    C.db.run(f'UPDATE merchants SET {"test_hash" if test else "key_hash"}=? WHERE tg_id=?', (hashlib.sha256(key.encode()).hexdigest(), tg_id))
     return key
 
 def auth(key):
-    m = re.fullmatch(r'SP_(\d{1,18}):[\w-]{20,80}', str(key or ''))
+    m = re.fullmatch(r'(SPT?)_(\d{1,18}):[\w-]{20,80}', str(key or ''))
     if not m: return None
-    mc = merchant(int(m.group(1)))
-    if not mc or not mc['key_hash'] or not hmac.compare_digest(mc['key_hash'], hashlib.sha256(key.encode()).hexdigest()): return None
+    mc = merchant(int(m.group(2)))
+    test = m.group(1) == 'SPT'                      # тестовый ключ видит только тестовые счета
+    saved = mc and mc['test_hash' if test else 'key_hash']
+    if not saved or not hmac.compare_digest(saved, hashlib.sha256(key.encode()).hexdigest()): return None
+    mc['test'] = test
     u = C.db.one('SELECT banned FROM users WHERE tg_id=?', (mc['tg_id'],))
     if (u and u[0]) or C.is_banned_raw(mc['wallet']): return None
     return mc
 
 def create_invoice(mc, p):
     asset, sym, dec = asset_info(p.get('currency') or p.get('asset'))
+    test = 1 if mc.get('test') else 0
+    if test and asset != 'TON': raise PayError('TEST_ONLY_GRAM: в тестовой сети принимается только GRAM')
     units = to_units(p.get('amount'), dec)
     try: ttl = int(p.get('expires_in') or 3600)
     except (ValueError, TypeError): raise PayError('BAD_EXPIRES_IN')
@@ -122,10 +130,10 @@ def create_invoice(mc, p):
     if C.db.one("SELECT count(*) FROM invoices WHERE tg_id=? AND status='active'", (mc['tg_id'],))[0] >= MAX_ACTIVE:
         raise PayError('TOO_MANY_ACTIVE_INVOICES')
     iid = secrets.token_hex(8)
-    C.db.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires) '
-             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?)",
+    C.db.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet) '
+             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?)",
              (iid, mc['tg_id'], mc['wallet'], asset, sym, dec, str(units), str(p.get('description') or '')[:300],
-              str(p.get('payload') or '')[:1000], url, t, t + ttl))
+              str(p.get('payload') or '')[:1000], url, t, t + ttl, test))
     return get_invoice(iid)
 
 # ---------------------------------------------------------------- проверка оплаты в блокчейне
@@ -147,19 +155,20 @@ def match(inv, events):
     return None
 
 def check_payments():
-    wallets = C.db.run("SELECT DISTINCT wallet FROM invoices WHERE status='active'", fetch=True)
+    wallets = C.db.run("SELECT DISTINCT wallet, testnet FROM invoices WHERE status='active'", fetch=True)
     paid = 0
-    for (w,) in wallets:
-        try: events = C.tonapi(f'/v2/accounts/{w}/events?limit=100').get('events', [])
+    for w, test in wallets:
+        path = f'/v2/accounts/{w}/events?limit=100'
+        try: events = (C.tonapi(path, True) if test else C.tonapi(path)).get('events', [])
         except Exception as e: C.log('pay watch error', C.short(w), e); continue
-        rows = C.db.run(f"SELECT {COLS} FROM invoices WHERE wallet=? AND status='active'", (w,), fetch=True)
+        rows = C.db.run(f"SELECT {COLS} FROM invoices WHERE wallet=? AND testnet=? AND status='active'", (w, test or 0), fetch=True)
         for inv in map(_row, rows):
             hit = match(inv, events)
             if hit:
                 C.db.run("UPDATE invoices SET status='paid', paid_at=?, payer=?, tx=?, hook_state=1, hook_next=0 WHERE id=? AND status='active'",
                          (C.now(), (hit[0] or '').lower(), hit[1], inv['id']))
                 paid += 1
-                C.send(inv['tg_id'], f'✅ <b>Счёт оплачен</b>\n{human(inv["units"], inv["decimals"])} {H(inv["symbol"])}'
+                C.send(inv['tg_id'], f'✅ <b>{"Тестовый счёт" if inv["testnet"] else "Счёт"} оплачен</b>\n{human(inv["units"], inv["decimals"])} {H(inv["symbol"])}'
                        + (f'\n«{H(inv["description"])}»' if inv['description'] else '') + f'\nID: <code>{inv["id"]}</code>')
             elif C.now() > inv['expires'] + 600:      # запас на задержку индексации
                 C.db.run("UPDATE invoices SET status='expired' WHERE id=? AND status='active'", (inv['id'],))
@@ -223,11 +232,11 @@ def api(h, method, params):
         elif method == 'createInvoice': res = public(create_invoice(mc, params))
         elif method == 'getInvoice':
             inv = get_invoice(params.get('invoice_id'))
-            if not inv or inv['tg_id'] != mc['tg_id']: raise PayError('INVOICE_NOT_FOUND')
+            if not inv or inv['tg_id'] != mc['tg_id'] or bool(inv['testnet']) != mc['test']: raise PayError('INVOICE_NOT_FOUND')
             res = public(inv)
         elif method == 'getInvoices':
             st = params.get('status'); n = max(1, min(int(params.get('count') or 100), 500))
-            sql, args = f'SELECT {COLS} FROM invoices WHERE tg_id=?', [mc['tg_id']]
+            sql, args = f'SELECT {COLS} FROM invoices WHERE tg_id=? AND COALESCE(testnet,0)=?', [mc['tg_id'], int(mc['test'])]
             if st in ('active', 'paid', 'expired'): sql += ' AND status=?'; args.append(st)
             res = {'items': [public(_row(r)) for r in C.db.run(sql + ' ORDER BY created DESC LIMIT ?', args + [n], fetch=True)]}
         else: return _json(h, 404, {'ok': False, 'error': 'METHOD_NOT_FOUND'})
@@ -285,7 +294,7 @@ def seller_name(tg_id):
 def info(inv):
     u = int(inv['units']); fee = fee_units(u, inv['asset'])
     status = 'expired' if inv['status'] == 'active' and C.now() > inv['expires'] else inv['status']
-    return {'status': status, 'expires': inv['expires'], 'currency': inv['symbol'], 'asset': inv['asset'], 'decimals': inv['decimals'],
+    return {'testnet': bool(inv['testnet']), 'status': status, 'expires': inv['expires'], 'currency': inv['symbol'], 'asset': inv['asset'], 'decimals': inv['decimals'],
             'main': str(u - fee), 'fee': str(fee), 'fee_to': FEE_WALLET, 'to': C.friendly(inv['wallet']), 'comment': comment(inv['id']),
             'description': inv['description'] or '', 'seller': seller_name(inv['tg_id'])}
 
@@ -296,7 +305,9 @@ def invoice_page(inv):
     p = public(inv); u = int(inv['units']); fee = fee_units(u, inv['asset']); to = C.friendly(inv['wallet'])
     amount = f'{p["amount"]} {p["currency"]}'
     seller = seller_name(inv['tg_id'])
-    head = (f'<div class="card"><p class="m">Счёт Starlify Pay' + (f' · {H(seller)}' if seller else '') + f'</p><h1>{H(amount)}</h1>'
+    test = bool(inv['testnet'])
+    head = ('<div class="card"><p><b>🧪 ТЕСТОВАЯ СЕТЬ</b><br><span class="m">Плати только тестовыми монетами из @testgiver_ton_bot. Настоящие деньги не отправляй.</span></p></div>' if test else '') + \
+        (f'<div class="card"><p class="m">Счёт Starlify Pay' + (f' · {H(seller)}' if seller else '') + f'</p><h1>{H(amount)}</h1>'
             + (f'<p>{H(inv["description"])}</p>' if inv['description'] else ''))
     if inv['status'] != 'active' or C.now() > inv['expires']:
         done = inv['status'] == 'paid'
@@ -314,10 +325,10 @@ def invoice_page(inv):
         f'<div class="card"><details><summary>Оплатить переводом вручную</summary><img src="data:image/png;base64,{qr}" alt="QR для оплаты">' + \
         row('Сумма', p['amount']) + row('Адрес', to) + row('Комментарий (обязательно)', comment(inv['id'])) + \
         (row('Токен', p['token_address']) if p['token_address'] else '') + \
-        f'<a class="btn alt" href="{H(link)}">Открыть в кошельке</a></details></div>'
+        ('' if test else f'<a class="btn alt" href="{H(link)}">Открыть в кошельке</a>') + '</details></div>'
     data = {'id': inv['id'], 'asset': inv['asset'], 'to': to, 'main': str(u - fee), 'fee': str(fee),
             'feeTo': FEE_WALLET, 'comment': comment(inv['id']), 'expires': inv['expires'], 'manifest': PAY_URL + '/pay/manifest.json',
-            'wallet': C.WALLET_URL}
+            'wallet': C.WALLET_URL, 'network': '-3' if test else '-239'}
     js = json.dumps(data).replace('<', '\\u003c')
     return _html('Оплата ' + amount, body + SCRIPTS + f'<script>const D={js};{PAY_JS}</script>')
 
@@ -344,7 +355,7 @@ async function messages(){
     return{address:jw,amount:'50000000',payload:await b64(c)}}));
 }
 $('#pay').onclick=async()=>{$('#pay').disabled=true;msg('');
-  try{await ui.sendTransaction({validUntil:Math.min(D.expires,Math.floor(Date.now()/1000)+600),network:'-239',messages:await messages()});msg('Отправлено. Жду подтверждения сети…');$('#pay').textContent='Проверяю оплату…'}
+  try{await ui.sendTransaction({validUntil:Math.min(D.expires,Math.floor(Date.now()/1000)+600),network:D.network,messages:await messages()});msg('Отправлено. Жду подтверждения сети…');$('#pay').textContent='Проверяю оплату…'}
   catch(e){$('#pay').disabled=false;msg(/reject|cancel|abort/i.test(e.message)?'Оплата отменена':e.message||'Не получилось')}};
 """
 
@@ -384,6 +395,7 @@ def check(body: bytes, header: str, secret: str) -> bool:
             f'<p>Ключ: команда /pay в боте <a href="https://t.me/{BOT_NAME}">@{BOT_NAME}</a>. Держи его только на своём сервере.</p></div>'
             f'<div class="card"><h2>Методы</h2><p>Адрес: <code>{H(base)}/МЕТОД</code>, заголовок <code>Starlify-Pay-API-Token</code>.</p>'
             '<p><b>createInvoice</b>: amount (строка), currency (GRAM, USDT или адрес токена), description, payload, expires_in (секунды, по умолчанию 3600), success_url</p>'
+            '<p><b>Тестовая сеть</b>: ключ <code>SPT_…</code> из /pay → «Тестовый ключ». Только GRAM, монеты бесплатно в @testgiver_ton_bot, в ответах <code>testnet: true</code>. Не выдавай настоящий товар за тестовые счета.</p>'
             '<p><b>getInvoice</b>: invoice_id<br><b>getInvoices</b>: status, count<br><b>getMe</b></p></div>'
             f'<div class="card"><h2>Python</h2>{pre(py)}<h2>JavaScript</h2>{pre(js)}</div>'
             '<div class="card"><h2>Вебхук</h2><p>Укажи https-адрес в /pay. После оплаты придёт POST с <code>update_type: "invoice_paid"</code> и объектом <code>invoice</code>. '
@@ -401,6 +413,7 @@ def scr_pay(u):
             f'Кошелёк: <code>{C.friendly(m["wallet"])}</code>\nAPI-ключ: {"создан" if m["key_hash"] else "ещё не создан"}\n'
             f'Вебхук: {H(m["webhook"]) if m["webhook"] else "не задан"}\nСчетов оплачено: {cnt.get("paid", 0)}, ждут оплаты: {cnt.get("active", 0)}')
     kb = [[C.B('🧾 Выставить счёт', 'p:inv')], [C.B('🔑 Новый ключ' if m['key_hash'] else '🔑 Создать ключ', 'p:key'), C.B('🔗 Вебхук', 'p:hook')]]
+    kb.append([C.B('🧪 Тестовый ключ', 'p:tkey'), C.B('🧪 Тестовый счёт', 'p:tinv')])
     if len(C.user_addrs(u['id'])) > 1: kb.append([C.B('👛 Сменить кошелёк', 'p:wal')])
     kb.append([{'text': '📖 Документация', 'url': PAY_URL + '/pay/docs'}, C.B('‹ В меню', 'm:home')])
     return text, kb
@@ -431,6 +444,14 @@ def callback(cq, u, chat, mid, data):
     if data == 'p:keyyes':
         key = new_key(u['id'])
         return C.show(chat, mid, f'🔑 <b>API-ключ</b>\n<code>{key}</code>\n\nСохрани его сейчас: повторно не покажу. Никому не передавай и не вставляй в код сайта, только на сервер.\nПосле копирования удали это сообщение.', BACK())
+    if data == 'p:tinv':
+        C.pending[chat] = {'t': 'pay_test'}
+        return C.show(chat, mid, '🧪 Тестовый счёт. Пришли сумму в тестовых GRAM и описание, например:\n<code>0.05 GRAM проверка</code>', BACK())
+    if data == 'p:tkey' and m['test_hash']:
+        return C.show(chat, mid, 'Старый тестовый ключ перестанет работать. Создать новый?', [[C.B('Да, создать', 'p:tkeyyes')]] + BACK())
+    if data in ('p:tkey', 'p:tkeyyes'):
+        key = new_key(u['id'], True)
+        return C.show(chat, mid, f'🧪 <b>Тестовый ключ</b>\n<code>{key}</code>\n\nРаботает только с тестовыми монетами (@testgiver_ton_bot). Сохрани сейчас: повторно не покажу.', BACK())
     if data == 'p:hook':
         C.pending[chat] = {'t': 'pay_hook'}
         return C.show(chat, mid, f'Пришли https-адрес для уведомлений об оплате или «-», чтобы убрать.\n\nСекрет для проверки подписи:\n<code>{m["secret"]}</code>', BACK())
@@ -452,7 +473,7 @@ def on_input(u, chat, kind, text):
         return C.send(chat, 'Вебхук сохранён ✅' if url else 'Вебхук убран', BACK())
     parts = text.split(maxsplit=2)
     try:
-        inv = create_invoice(m, {'amount': parts[0], 'currency': parts[1] if len(parts) > 1 else 'GRAM',
+        inv = create_invoice(dict(m, test=kind == 'pay_test'), {'amount': parts[0], 'currency': parts[1] if len(parts) > 1 else 'GRAM',
                                  'description': parts[2] if len(parts) > 2 else '', 'expires_in': 86400})
     except PayError as e: return C.send(chat, f'Не получилось: {H(str(e))}\nПример: <code>5 GRAM за кофе</code>', BACK())
     p = public(inv)

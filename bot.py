@@ -167,7 +167,7 @@ def fmt(v: float, maxd=None) -> str:
 # ================================================================ TonAPI
 _last_call = 0.0
 _tapi_lock = threading.Lock()
-def tonapi(path):
+def tonapi(path, testnet=False):
     global _last_call
     headers = {'Authorization': f'Bearer {TONAPI_KEY}'} if TONAPI_KEY else {}
     for attempt in range(4):
@@ -175,7 +175,7 @@ def tonapi(path):
             wait = (0.15 if TONAPI_KEY else 1.1) - (time.time() - _last_call)
             if wait > 0: time.sleep(wait)
             _last_call = time.time()
-        r = requests.get('https://tonapi.io' + path, headers=headers, timeout=20)
+        r = requests.get(('https://testnet.tonapi.io' if testnet else 'https://tonapi.io') + path, headers=headers, timeout=20)
         if r.status_code == 429: time.sleep(1.5 * (attempt + 1)); continue
         r.raise_for_status(); return r.json()
     raise RuntimeError('TonAPI перегружен')
@@ -534,6 +534,7 @@ EN = [
 ]
 EN += [('Starlify Pay: приём оплат', 'Starlify Pay: accept payments'), ('счета и API для приёма платежей', 'invoices and a payments API'), ('Приём платежей и API', 'Payments and API'), ('Принимай GRAM, USDT и токены в своём боте или на сайте. Деньги приходят прямо на твой кошелёк, комиссия 0,1%.', 'Accept GRAM, USDT and tokens in your bot or website. Money goes straight to your wallet, 0.1% fee.'), ('Сначала привяжи кошелёк: на него будут приходить оплаты.', 'Link a wallet first: payments will arrive there.'), ('API-ключ: ', 'API key: '), ('ещё не создан', 'not created yet'), ('создан', 'created'), ('Вебхук сохранён', 'Webhook saved'), ('Вебхук убран', 'Webhook removed'), ('Вебхук', 'Webhook'), ('не задан', 'not set'), ('Счетов оплачено', 'Invoices paid'), ('ждут оплаты', 'awaiting payment'), ('Выставить счёт', 'Create invoice'), ('Новый ключ', 'New key'), ('Создать ключ', 'Create key'), ('Сменить кошелёк', 'Change wallet'), ('Документация', 'Docs'), ('Пришли сумму, валюту и описание. Примеры:', 'Send amount, currency and description. Examples:'), ('за кофе', 'for coffee'), ('подписка', 'subscription'), ('Старый ключ перестанет работать. Создать новый?', 'The old key will stop working. Create a new one?'), ('Да, создать', 'Yes, create'), ('Сохрани его сейчас: повторно не покажу. Никому не передавай и не вставляй в код сайта, только на сервер.', 'Save it now: it will not be shown again. Keep it on your server only.'), ('После копирования удали это сообщение.', 'Delete this message after copying.'), ('API-ключ', 'API key'), ('Пришли https-адрес для уведомлений об оплате или «-», чтобы убрать.', 'Send an https URL for payment notifications, or «-» to remove.'), ('Секрет для проверки подписи:', 'Signature secret:'), ('На какой кошелёк принимать оплаты? Уже выставленные счета не изменятся.', 'Which wallet should receive payments? Existing invoices will not change.'), ('Нужен открытый адрес, который начинается с https://', 'A public https:// URL is required'), ('Счёт не найден', 'Invoice not found'), ('Счёт оплачен', 'Invoice paid'), ('Счёт на', 'Invoice for'), ('Действует 24 часа. Перешли ссылку покупателю:', 'Valid for 24 hours. Send this link to the buyer:'), ('Открыть страницу оплаты', 'Open payment page'), ('Статус: ', 'Status: '), ('ждёт оплаты', 'awaiting payment'), ('оплачен', 'paid'), ('просрочен', 'expired'), ('Оплатить', 'Pay'), ('Не получилось', 'Failed'), ('Пример:', 'Example:')]
 EN += [('Оплатить из Starlify', 'Pay with Starlify'), ('Другим кошельком', 'Other wallet')]
+EN += [('Тестовый ключ', 'Test key'), ('Тестовый счёт', 'Test invoice')]
 EN.sort(key=lambda p: -len(p[0]))
 
 def en(text):
