@@ -24,7 +24,10 @@ PUBLIC_URL = os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
 PORT = int(os.environ.get('PORT', '10000'))
 DRY_RUN = os.environ.get('DRY_RUN') == '1'
 WEBHOOK_SECRET = hashlib.sha256(('starlify:' + TOKEN).encode()).hexdigest()[:32] if TOKEN else ''
-ALLOWED_ORIGINS = {'https://vexelele-wallet.onrender.com', 'http://localhost:5173', 'http://127.0.0.1:5173'}
+SITE = 'https://starlify.xyz'
+# Mini App остаётся на старом адресе (WALLET_URL): кошельки в Telegram привязаны к нему и после смены адреса пропали бы
+ALLOWED_ORIGINS = {'https://vexelele-wallet.onrender.com', SITE, 'https://www.starlify.xyz',
+                   'https://appassets.androidplatform.net', 'http://127.0.0.1:47615', 'http://localhost:5173', 'http://127.0.0.1:5173'}
 MAX_ADDRS = 5
 PAGE = 8
 H = html.escape
@@ -49,6 +52,7 @@ class DB:
                     UNIQUE (tg_id, raw))""")
         self.run("""CREATE TABLE IF NOT EXISTS banned_addrs (raw TEXT PRIMARY KEY, reason TEXT, at BIGINT)""")
         self.run("""CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, notifications INTEGER DEFAULT 0)""")
+        self.run(f"""CREATE TABLE IF NOT EXISTS alerts (id {auto} PRIMARY KEY, tg_id BIGINT, price REAL, above INTEGER)""")
         # кошельки, которые открывали Starlify Wallet (отмечаются при каждом открытии)
         self.run("""CREATE TABLE IF NOT EXISTS wallets (raw TEXT PRIMARY KEY, net TEXT, ver TEXT, src TEXT, tg_id BIGINT,
                     first_seen BIGINT, last_seen BIGINT, opens INTEGER DEFAULT 0)""")
@@ -289,10 +293,23 @@ def scr_home(u):
             + (f'Слежу за {len(a)} {"адресом" if len(a) == 1 else "адресами"} и пишу о каждом поступлении 🔔' if a else
                'Привяжи адрес кошелька, и я буду писать о каждом поступлении 🔔'))
     kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📈 Курс TON', 'm:price')],
-          [B('📋 Мои адреса', 'm:addrs'), B('⚙️ Уведомления', 'm:set')],
+          [B('📋 Мои адреса', 'm:addrs'), B('🧾 История', 'm:hist')],
+          [B('🎯 Сигнал о цене', 'm:alerts'), B('⚙️ Уведомления', 'm:set')],
+          [B('📥 Скачать', 'm:dl'), {'text': '🌐 Сайт', 'url': SITE}],
           [B('✍️ Разработчику', 'm:fb'), B('❓ Помощь', 'm:help')]]
     if is_admin(u): kb.append([B('🛠 Админка', 'ad:home')])
     return text, kb
+
+def scr_download():
+    text = ('📥 <b>Скачать Starlify Wallet</b>\n\n'
+            'Android и Windows ставятся из файла, расширение — для Chrome и Edge.\n\n'
+            '<b>iPhone:</b> открой starlify.xyz в Safari → «Поделиться» → «На экран „Домой“».\n\n'
+            '24 слова вводи только в самом кошельке и никому не отправляй.')
+    def link(t, path=''): return {'text': t, 'url': SITE + path}
+    return text, [[link('🤖 Android (APK)', '/downloads/Starlify-Wallet.apk')],
+                  [link('🖥 Windows (EXE)', '/downloads/Starlify-Wallet.exe')],
+                  [link('🧩 Расширение', '/downloads/Starlify-Wallet-extension.zip')],
+                  [link('🌐 Веб-версия')], [B('‹ Назад', 'm:home')]]
 
 def scr_price():
     r = ton_rates()
@@ -318,6 +335,69 @@ def convert(text):
     else:
         t = val / up; out = f'${fmt(val, 2)} ≈ <b>{fmt(t)} TON</b>' + (f' ≈ {fmt(t * hp, 2)} ₴' if hp else '')
     return '💱 ' + out
+
+# ---------------------------------------------------------------- история и сигналы о цене
+MAX_ALERTS = 5
+
+def history_text(raw):
+    lines = []
+    for e in tonapi(f'/v2/accounts/{raw}/events?limit=20').get('events', []):
+        for a in e.get('actions', []):
+            ton = a.get('type') == 'TonTransfer'
+            t = a.get('TonTransfer') if ton else a.get('JettonTransfer')
+            if not t or e.get('is_scam'): continue
+            inc = ((t.get('recipient') or {}).get('address') or '').lower() == raw
+            jet = t.get('jetton') or {}
+            amount = int(t.get('amount') or 0) / 10 ** (9 if ton else int(jet.get('decimals', 9)))
+            sym = 'TON' if ton else str(jet.get('symbol', ''))
+            other = ((t.get('sender' if inc else 'recipient') or {}).get('address') or '')
+            when = time.strftime('%d.%m %H:%M', time.gmtime(e.get('timestamp', 0)))
+            lines.append(f'{"🟢 +" if inc else "⚪️ −"}{fmt(amount)} {H(sym)} · {when}'
+                         + (f'\n     {"от" if inc else "кому"} {short(friendly(other))}' if ':' in other else ''))
+        if len(lines) >= 10: break
+    head = f'🧾 <b>Последние операции</b>\n<code>{short(friendly(raw))}</code>\n\n'
+    return head + ('\n'.join(lines[:10]) + '\n\nВремя по UTC' if lines else 'Переводов пока нет')
+
+def scr_history(u, aid=None):
+    a = user_addrs(u['id'])
+    if not a: return scr_addrs(u)
+    cur, raw = next(((i, r) for i, r in a if str(i) == str(aid)), a[0])
+    try: text = history_text(raw)
+    except Exception: text = 'Не удалось загрузить историю, попробуй через минуту'
+    kb = [[B(f'{"• " if i == cur else ""}{short(friendly(r))}', f'a:hist:{i}')] for i, r in a] if len(a) > 1 else []
+    kb.append([B('🔄 Обновить', f'a:hist:{cur}'), B('‹ Назад', 'm:home')])
+    return text, kb
+
+def scr_alerts(u):
+    rows = db.run('SELECT id, price, above FROM alerts WHERE tg_id=? ORDER BY price', (u['id'],), fetch=True)
+    now_price = ton_usd()
+    text = '🎯 <b>Сигналы о цене TON</b>\n\n' + (f'Сейчас: <b>${fmt(now_price, 4)}</b>\n\n' if now_price else '')
+    text += 'Напишу один раз, когда цена дойдёт до твоей отметки.' if rows else 'Сигналов пока нет.'
+    kb = [[B(f'{"📈 выше" if above else "📉 ниже"} ${fmt(p, 4)}  ✕', f'al:del:{i}')] for i, p, above in rows]
+    if len(rows) < MAX_ALERTS: kb.append([B('➕ Новый сигнал', 'al:add')])
+    kb.append([B('‹ Назад', 'm:home')])
+    return text, kb
+
+def add_alert(u, chat, text):
+    try: price = float(text.strip().lstrip('$').replace(',', '.'))
+    except ValueError: price = 0
+    cur = ton_usd()
+    if not (0 < price < 1e6) or not cur:
+        return send(chat, 'Пришли цену в долларах числом, например 2.5', [[B('‹ Назад', 'm:alerts')]])
+    if db.one('SELECT count(*) FROM alerts WHERE tg_id=?', (u['id'],))[0] >= MAX_ALERTS:
+        return send(chat, f'Можно до {MAX_ALERTS} сигналов', [[B('‹ Назад', 'm:alerts')]])
+    db.run('INSERT INTO alerts (tg_id, price, above) VALUES (?,?,?)', (u['id'], price, 1 if price > cur else 0))
+    t, kb = scr_alerts(u); return send(chat, t, kb)
+
+def check_alerts():
+    cur = ton_usd()
+    if not cur or time.time() - _rate['at'] > 600: return 0
+    rows = db.run('SELECT a.id, a.tg_id, a.price FROM alerts a JOIN users u ON u.tg_id=a.tg_id WHERE u.banned=0 '
+                  'AND ((a.above=1 AND a.price<=?) OR (a.above=0 AND a.price>=?))', (cur, cur), fetch=True)
+    for i, tg_id, price in rows:
+        db.run('DELETE FROM alerts WHERE id=?', (i,))
+        send(tg_id, f'🎯 <b>TON дошёл до ${fmt(price, 4)}</b>\nСейчас: ${fmt(cur, 4)}', [[WALLET], [B('🎯 Сигналы', 'm:alerts')]])
+    return len(rows)
 
 def admin_ids():
     if not ADMINS: return []
@@ -373,6 +453,9 @@ HELP = ('<b>Помощь</b>\n\n'
         '💰 <b>Баланс</b> — TON и токены на привязанных адресах\n'
         '📈 <b>Курс TON</b> — цена в $ и ₴; напиши «10 ton» или «50 usd» для пересчёта\n'
         '⚙️ <b>Уведомления</b> — включить, выключить, порог мелких сумм, скам\n'
+        '📥 <b>Скачать</b> — приложения для Android и Windows, расширение, инструкция для iPhone (/download)\n'
+        '🧾 <b>История</b> — последние переводы по привязанным адресам (/history)\n'
+        '🎯 <b>Сигнал о цене</b> — напишу, когда TON дойдёт до твоей отметки (/alert)\n'
         '✍️ <b>Разработчику</b> — отправить вопрос или идею, ответ придёт сюда\n\n'
         'Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю')
 
@@ -398,6 +481,8 @@ def on_message(m):
     if st and text and not text.startswith('/'):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
+        if st['t'] == 'alert':
+            pending.pop(chat, None); return add_alert(u, chat, text)
         if st['t'] == 'add':
             pending.pop(chat, None)
             raw = parse_address(text)
@@ -408,6 +493,9 @@ def on_message(m):
         t, kb = scr_home(u); return send(chat, t, kb)
     if cmd == '/help': return send(chat, HELP, [[B('‹ В меню', 'm:home')]])
     if cmd == '/price': t, kb = scr_price(); return send(chat, t, kb)
+    if cmd == '/history': t, kb = scr_history(u); return send(chat, t, kb)
+    if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
+    if cmd == '/download': t, kb = scr_download(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
     if cmd == '/list': t, kb = scr_addrs(u); return send(chat, t, kb)
     if cmd == '/admin':
@@ -436,6 +524,16 @@ def on_callback(cq):
     elif data == 'm:help': t, kb = HELP, [[B('‹ В меню', 'm:home')]]
     elif data == 'm:set': t, kb = scr_settings(u)
     elif data == 'm:price': t, kb = scr_price()
+    elif data == 'm:dl': t, kb = scr_download()
+    elif data == 'm:alerts': pending.pop(chat, None); t, kb = scr_alerts(u)
+    elif data == 'al:add':
+        pending[chat] = {'t': 'alert'}
+        t, kb = 'Пришли цену TON в долларах, например 2.5', [[B('Отмена', 'm:alerts')]]
+    elif data.startswith('al:del:'):
+        db.run('DELETE FROM alerts WHERE id=? AND tg_id=?', (int(data.split(':')[2]), u['id'])); t, kb = scr_alerts(u); note = 'Сигнал удалён'
+    elif data == 'm:hist' or data.startswith('a:hist:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Загружаю историю…'); note = 'answered'
+        t, kb = scr_history(u, data.split(':')[2] if data.startswith('a:hist:') else None)
     elif data == 'm:fb':
         pending[chat] = {'t': 'fb'}
         t, kb = 'Напиши сообщение — оно уйдёт разработчику (вопрос, идея или проблема).', [[B('Отмена', 'm:home')]]
@@ -741,6 +839,8 @@ def watcher():
                 try: check_address(raw)
                 except Exception as e: log('watch error', short(raw), e)
         except Exception as e: log('watcher loop error', e)
+        try: check_alerts()
+        except Exception as e: log('alerts error', e)
         time.sleep(15)
 
 def keepalive():
@@ -798,7 +898,11 @@ def setup_telegram():
     tg('setChatMenuButton', menu_button={'type': 'web_app', 'text': 'Кошелёк', 'web_app': {'url': WALLET_URL}})
     tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'balance', 'description': 'Баланс'},
                                   {'command': 'price', 'description': 'Курс TON'}, {'command': 'list', 'description': 'Мои адреса'},
+                                  {'command': 'download', 'description': 'Скачать кошелёк'},
+                                  {'command': 'history', 'description': 'История операций'},
+                                  {'command': 'alert', 'description': 'Сигнал о цене TON'},
                                   {'command': 'help', 'description': 'Помощь'}])
+    tg('setMyDescription', description='Официальный бот Starlify Wallet: TON-кошелёк в Telegram, уведомления о поступлениях, курс TON и ссылки на приложения.\n\nСайт: starlify.xyz')
     tg('setMyShortDescription', short_description='TON-кошелёк и уведомления о поступлениях')
 
 def main():
