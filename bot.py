@@ -9,7 +9,7 @@
   RENDER_EXTERNAL_URL — подставляет Render; нужен для вебхука Telegram
 Команда админки: /admin
 """
-import base64, hashlib, html, io, json, os, re, sqlite3, threading, time
+import base64, hashlib, html, io, json, os, re, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -291,6 +291,8 @@ def find_user(token):
     if token.lstrip('-').isdigit(): return db.one('SELECT tg_id, username, first_name, banned, ban_reason, joined, last_seen FROM users WHERE tg_id=?', (int(token),))
     return db.one('SELECT tg_id, username, first_name, banned, ban_reason, joined, last_seen FROM users WHERE lower(username)=?', (token.lower(),))
 
+import pay
+
 pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 
 # ---------------------------------------------------------------- экраны пользователя
@@ -305,6 +307,7 @@ def scr_home(u):
           [B('📋 Мои адреса', 'm:addrs'), B('🧾 История', 'm:hist')],
           [B('🎯 Сигнал о цене', 'm:alerts'), B('⚙️ Уведомления', 'm:set')],
           [B('📤 Получить', 'm:recv'), B('💸 Запросить сумму', 'm:req')],
+          [B('🧾 Starlify Pay: приём оплат', 'p:home')],
           [B('📥 Скачать', 'm:dl'), {'text': '🌐 Сайт', 'url': SITE}],
           [B('Язык: русский', 's:lang')],
           [B('✍️ Разработчику', 'm:fb'), B('❓ Помощь', 'm:help')]]
@@ -529,6 +532,7 @@ EN = [
  ('Доступ к боту ограничен.', 'Access to the bot is restricted.'), ('Доступ ограничен', 'Access restricted'), ('Причина:', 'Reason:'),
  ('Исходящие: выключить', 'Outgoing: turn off'), ('Исходящие: включить', 'Outgoing: turn on'), ('День', 'Day'), ('Неделя', 'Week'), ('Месяц', 'Month'), ('Обновить', 'Refresh'), ('Отмена', 'Cancel'), ('В меню', 'Menu'), ('Назад', 'Back'), ('все', 'all'),
 ]
+EN += [('Starlify Pay: приём оплат', 'Starlify Pay: accept payments'), ('счета и API для приёма платежей', 'invoices and a payments API'), ('Приём платежей и API', 'Payments and API'), ('Принимай GRAM, USDT и токены в своём боте или на сайте. Деньги приходят прямо на твой кошелёк, комиссия 0,1%.', 'Accept GRAM, USDT and tokens in your bot or website. Money goes straight to your wallet, 0.1% fee.'), ('Сначала привяжи кошелёк: на него будут приходить оплаты.', 'Link a wallet first: payments will arrive there.'), ('API-ключ: ', 'API key: '), ('ещё не создан', 'not created yet'), ('создан', 'created'), ('Вебхук сохранён', 'Webhook saved'), ('Вебхук убран', 'Webhook removed'), ('Вебхук', 'Webhook'), ('не задан', 'not set'), ('Счетов оплачено', 'Invoices paid'), ('ждут оплаты', 'awaiting payment'), ('Выставить счёт', 'Create invoice'), ('Новый ключ', 'New key'), ('Создать ключ', 'Create key'), ('Сменить кошелёк', 'Change wallet'), ('Документация', 'Docs'), ('Пришли сумму, валюту и описание. Примеры:', 'Send amount, currency and description. Examples:'), ('за кофе', 'for coffee'), ('подписка', 'subscription'), ('Старый ключ перестанет работать. Создать новый?', 'The old key will stop working. Create a new one?'), ('Да, создать', 'Yes, create'), ('Сохрани его сейчас: повторно не покажу. Никому не передавай и не вставляй в код сайта, только на сервер.', 'Save it now: it will not be shown again. Keep it on your server only.'), ('После копирования удали это сообщение.', 'Delete this message after copying.'), ('API-ключ', 'API key'), ('Пришли https-адрес для уведомлений об оплате или «-», чтобы убрать.', 'Send an https URL for payment notifications, or «-» to remove.'), ('Секрет для проверки подписи:', 'Signature secret:'), ('На какой кошелёк принимать оплаты? Уже выставленные счета не изменятся.', 'Which wallet should receive payments? Existing invoices will not change.'), ('Нужен открытый адрес, который начинается с https://', 'A public https:// URL is required'), ('Счёт не найден', 'Invoice not found'), ('Счёт оплачен', 'Invoice paid'), ('Счёт на', 'Invoice for'), ('Действует 24 часа. Перешли ссылку покупателю:', 'Valid for 24 hours. Send this link to the buyer:'), ('Открыть страницу оплаты', 'Open payment page'), ('Статус: ', 'Status: '), ('ждёт оплаты', 'awaiting payment'), ('оплачен', 'paid'), ('просрочен', 'expired'), ('Оплатить', 'Pay'), ('Не получилось', 'Failed'), ('Пример:', 'Example:')]
 EN.sort(key=lambda p: -len(p[0]))
 
 def en(text):
@@ -729,6 +733,7 @@ HELP = ('<b>Помощь</b>\n\n'
         '🧾 <b>История</b> — последние переводы по привязанным адресам (/history)\n'
         '🎯 <b>Сигнал о цене</b> — напишу, когда TON дойдёт до твоей отметки (/alert)\n'
         '📤 <b>Получить</b> — QR-код адреса и запрос оплаты (/receive)\n'
+        '🧾 <b>Starlify Pay</b> — счета и API для приёма платежей (/pay)\n'
         '✍️ <b>Разработчику</b> — отправить вопрос или идею, ответ придёт сюда\n\n'
         'Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю')
 
@@ -752,11 +757,15 @@ def on_message(m):
         send(chat, '⛔ Доступ к боту ограничен.' + (f'\nПричина: {H(banned[1])}' if banned[1] else '')); return
     text = (m.get('text') or '').strip()
     st = pending.get(chat)
+    inv = re.fullmatch(r'/start inv_([0-9a-f]{16})', text)
+    if inv: pending.pop(chat, None); return pay.show_invoice(chat, inv.group(1))   # платить можно и без привязки кошелька
     if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
         pending.pop(chat, None); return show_home(u, chat)
     if st and text and not text.startswith('/'):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
+        if st['t'].startswith('pay_'):
+            pending.pop(chat, None); return pay.on_input(u, chat, st['t'], text)
         if st['t'] == 'req':
             pending.pop(chat, None); return payment_request(u, chat, st['raw'], text)
         if st['t'] == 'alert':
@@ -773,6 +782,7 @@ def on_message(m):
     if cmd == '/history': t, kb = scr_history(u); return send(chat, t, kb)
     if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
     if cmd == '/receive': return receive(u, chat)
+    if cmd == '/pay': return send(chat, *pay.scr_pay(u))
     if cmd == '/download': t, kb = scr_download(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
     if cmd == '/list': t, kb = scr_addrs(u); return send(chat, t, kb)
@@ -798,6 +808,7 @@ def on_callback(cq):
         return
     note = None
     if locked(u) and data not in ('m:home', 'm:help', 'm:fb', 's:lang'): data = 'm:home'
+    if data.startswith('p:'): return pay.callback(cq, u, chat, mid, data)
     if data in ('m:home', 'm:price') or data.startswith('c:'):
         tg('answerCallbackQuery', callback_query_id=cq['id'])
         pending.pop(chat, None)
@@ -1172,6 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin in ALLOWED_ORIGINS: self.send_header('Access-Control-Allow-Origin', origin)
         self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
+        if pay.handle(self, False): return
         u = urlparse(self.path)
         if u.path == '/health': return self._json(200, {'ok': True, 'token': bool(TOKEN), 'db': 'postgres' if db.pg else 'sqlite'})
         if u.path == '/api/check':
@@ -1180,6 +1192,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {'banned': is_banned_raw(raw)})
         self._json(404, {'error': 'not found'})
     def do_POST(self):
+        if pay.handle(self, True): return
         if self.path == '/api/check':
             # кошелёк отмечается при открытии: {a, net, ver, src, dev, bal, init}; body text/plain, чтобы обойтись без preflight
             n = min(int(self.headers.get('Content-Length', '0')), 8192)
@@ -1219,6 +1232,7 @@ def setup_telegram():
                                   {'command': 'history', 'description': 'История операций'},
                                   {'command': 'receive', 'description': 'QR-код и адрес'},
                                   {'command': 'alert', 'description': 'Сигнал о цене GRAM'},
+                                  {'command': 'pay', 'description': 'Приём платежей и API'},
                                   {'command': 'help', 'description': 'Помощь'}])
     tg('setMyDescription', description='Официальный бот Starlify Wallet: TON-кошелёк в Telegram, уведомления о поступлениях, курс TON и ссылки на приложения.\n\nСайт: starlify.xyz')
     tg('setMyShortDescription', short_description='TON-кошелёк и уведомления о поступлениях')
@@ -1226,10 +1240,13 @@ def setup_telegram():
 def main():
     global db
     db = DB()
+    pay.init(sys.modules[__name__])
     log('db:', 'postgres' if db.pg else 'sqlite (временная, задай DATABASE_URL)', '| admins:', ', '.join(ADMINS) or '—')
     if TOKEN and PUBLIC_URL and not DRY_RUN: setup_telegram()
     elif not TOKEN: log('TELEGRAM_BOT_TOKEN не задан: бот ждёт токен (задай его в настройках Render)')
-    if TOKEN: threading.Thread(target=watcher, daemon=True).start()
+    if TOKEN:
+        threading.Thread(target=watcher, daemon=True).start()
+        threading.Thread(target=pay.watcher, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
     log('http on', PORT)
     ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
