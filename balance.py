@@ -134,6 +134,14 @@ def move_jar(pid, amount, into):
         pay.D.run(f'UPDATE projects SET {_jar_col()}=? WHERE id=?', (have + amount if into else have - amount, pid))
 
 # ---------------------------------------------------------------- пополнения
+def bounced(event, wallet, sender):
+    """Перевод отскочил назад тем же событием: денег на кошельке не осталось."""
+    for a in event.get('actions', []):
+        t = a.get('TonTransfer')
+        if (t and str((t.get('sender') or {}).get('address', '')).lower() == wallet
+                and str((t.get('recipient') or {}).get('address', '')).lower() == str(sender or '').lower()): return True
+    return False
+
 def incoming(event):
     """Переводы на общий кошелёк из события: [(номер_действия, сумма, комментарий, отправитель)]"""
     pool = pool_address(); out = []
@@ -141,7 +149,9 @@ def incoming(event):
         t = a.get('TonTransfer')
         if a.get('status') != 'ok' or not t or str((t.get('recipient') or {}).get('address', '')).lower() != pool: continue
         if str((t.get('sender') or {}).get('address', '')).lower() == pool: continue
-        out.append((i, int(t.get('amount') or 0), str(t.get('comment') or '').strip(), (t.get('sender') or {}).get('address')))
+        sender = (t.get('sender') or {}).get('address')
+        if bounced(event, pool, sender): continue
+        out.append((i, int(t.get('amount') or 0), str(t.get('comment') or '').strip(), sender))
     return out
 
 def credit_deposit(event, only_project=None):
@@ -152,7 +162,7 @@ def credit_deposit(event, only_project=None):
         pid = only_project or (m.group(1).lower() if m else None)
         if comment.startswith('SP-'):        # оплата счёта зачисляется вместе со счётом
             inv = pay.get_invoice(comment[3:])
-            if inv and inv['nofee'] and inv['tx'] == event.get('event_id'): continue
+            if inv and inv['nofee'] and (inv['status'] == 'active' or inv['tx'] == event.get('event_id')): continue
         p = projects.get(pid) if pid else None
         if p and amount > 0 and credit(f'dep:{event.get("event_id")}:{i}', pid, amount):
             done.append((p, amount))
@@ -173,6 +183,12 @@ def scan():
         if event.get('in_progress'): continue
         for p, amount in credit_deposit(event):
             pay.C.send(p['owner'], f'💰 Пополнение «{pay.H(p["name"])}»: {fmt(amount)} GRAM' + (' (тест)' if TEST else ''))
+        for i, amount, comment, _ in incoming(event):      # деньги, которые никому не зачислились, не должны теряться молча
+            inv = pay.get_invoice(comment[3:]) if comment.startswith('SP-') else None
+            if inv and (inv['status'] == 'active' or inv['tx'] == event.get('event_id')): continue
+            if amount >= NANO // 100 and not pay.D.one('SELECT 1 FROM ledger WHERE ref=?', (f'{NET}:dep:{event.get("event_id")}:{i}',)):
+                _alert_admins(f'❓ Starlify Pay: перевод {fmt(amount)} GRAM не зачислен (комментарий «{pay.H(comment[:60])}»).\n'
+                              f'Зачислить: <code>/spcredit {event.get("event_id")} номер_проекта</code>')
     done = [int(e.get('lt') or 0) for e in events if not e.get('in_progress')]
     newest = min(unfinished) - 1 if unfinished else max(done, default=seen)
     if newest > seen:

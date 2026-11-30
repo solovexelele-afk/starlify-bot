@@ -17,12 +17,22 @@ def user_of(init):
     except (KeyError, ValueError, IndexError): return None
     return u if fresh else None
 
+_hits = {}
+
+def too_often(tg_id, limit=30, window=30):
+    """Один человек не должен выбрать весь лимит запросов к блокчейну."""
+    now = pay.C.now()
+    recent = [t for t in _hits.get(tg_id, []) if now - t < window]
+    _hits[tg_id] = recent + [now]
+    return len(recent) >= limit
+
 def handle(h, action):
     try:
         n = max(0, min(int(h.headers.get('Content-Length', '0')), 8192))
         d = json.loads(h.rfile.read(n) or b'{}')
         u = user_of(str(d.get('init', ''))[:4096])
         if not u: return pay._json(h, 401, {'error': 'Закрой кошелёк и открой заново из бота'})
+        if too_often(u['id']): return pay._json(h, 429, {'error': 'Слишком часто, подожди полминуты'})
         banned = pay.C.touch_user(u)
         if banned and banned[0]: return pay._json(h, 403, {'error': 'Доступ ограничен'})
         pay._json(h, 200, run(u, action, d))

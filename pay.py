@@ -189,6 +189,7 @@ def match(inv, events):
                 if t and str((t.get('jetton') or {}).get('address', '')).lower() != inv['asset']: t = None
             if not t or str((t.get('recipient') or {}).get('address', '')).lower() != inv['wallet']: continue
             if str(t.get('comment') or '').strip() != comment(inv['id']) or int(t.get('amount') or 0) < need: continue
+            if inv['nofee'] and balance.bounced(ev, inv['wallet'], (t.get('sender') or {}).get('address')): continue
             return (t.get('sender') or {}).get('address'), ev.get('event_id'), int(t.get('amount') or 0)
     return None
 
