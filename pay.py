@@ -7,6 +7,7 @@ import requests
 
 C = None                      # модуль бота: db, tg, send, tonapi и т.д.
 H = None
+PAY_URL = os.environ.get('PAY_URL', 'https://starlify.xyz').rstrip('/')   # /pay/* на сайте проксируется на бота (Rewrite в Render)
 FEE_PERMILLE = 1              # комиссия сервиса 0,1% (входит в сумму счёта)
 FEE_WALLET = os.environ.get('PAY_FEE_WALLET', 'UQCqz9N-5BpN-QUTCuBxgBZDY9ScgcaB-PvTDRPvjqxTHubf').strip()
 MIN_TON_FEE = 1_000_000       # меньше 0,001 GRAM отдельным переводом не шлём
@@ -66,7 +67,7 @@ def fee_units(units, asset):
 COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx'
 def _row(r): return dict(zip(COLS.replace(' ', '').split(','), r)) if r else None
 def get_invoice(iid): return _row(C.db.one(f'SELECT {COLS} FROM invoices WHERE id=?', (str(iid),)))
-def page_url(iid): return f'{C.PUBLIC_URL}/pay/i/{iid}'
+def page_url(iid): return f'{PAY_URL}/pay/i/{iid}'
 def comment(iid): return 'SP-' + iid
 
 def public(inv):
@@ -251,7 +252,7 @@ def handle(h, post):
         api(h, parts[1], params); return True
     if post: _json(h, 404, {'ok': False}); return True
     if parts == ['manifest.json']:
-        _json(h, 200, {'url': C.PUBLIC_URL, 'name': 'Starlify Pay', 'iconUrl': 'https://vexelele-wallet.onrender.com/icon-192.png'}); return True
+        _json(h, 200, {'url': PAY_URL, 'name': 'Starlify Pay', 'iconUrl': 'https://starlify.xyz/icon-192.png'}); return True
     if parts == ['docs']: _out(h, 200, docs_page().encode(), 'text/html; charset=utf-8'); return True
     inv = get_invoice(parts[1]) if len(parts) == 2 else None
     if inv and parts[0] == 'i': _out(h, 200, invoice_page(inv).encode(), 'text/html; charset=utf-8')
@@ -315,7 +316,7 @@ def invoice_page(inv):
         (row('Токен', p['token_address']) if p['token_address'] else '') + \
         f'<a class="btn alt" href="{H(link)}">Открыть в кошельке</a></details></div>'
     data = {'id': inv['id'], 'asset': inv['asset'], 'to': to, 'main': str(u - fee), 'fee': str(fee),
-            'feeTo': FEE_WALLET, 'comment': comment(inv['id']), 'expires': inv['expires'], 'manifest': C.PUBLIC_URL + '/pay/manifest.json',
+            'feeTo': FEE_WALLET, 'comment': comment(inv['id']), 'expires': inv['expires'], 'manifest': PAY_URL + '/pay/manifest.json',
             'wallet': C.WALLET_URL}
     js = json.dumps(data).replace('<', '\\u003c')
     return _html('Оплата ' + amount, body + SCRIPTS + f'<script>const D={js};{PAY_JS}</script>')
@@ -354,7 +355,7 @@ def _html(title, body):
             f'<meta name="robots" content="noindex"><title>{H(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>')
 
 def docs_page():
-    base = C.PUBLIC_URL + '/pay/api'
+    base = PAY_URL + '/pay/api'
     py = f'''import requests
 API = "{base}"
 HEAD = {{"Starlify-Pay-API-Token": "ТВОЙ_КЛЮЧ"}}
@@ -401,7 +402,7 @@ def scr_pay(u):
             f'Вебхук: {H(m["webhook"]) if m["webhook"] else "не задан"}\nСчетов оплачено: {cnt.get("paid", 0)}, ждут оплаты: {cnt.get("active", 0)}')
     kb = [[C.B('🧾 Выставить счёт', 'p:inv')], [C.B('🔑 Новый ключ' if m['key_hash'] else '🔑 Создать ключ', 'p:key'), C.B('🔗 Вебхук', 'p:hook')]]
     if len(C.user_addrs(u['id'])) > 1: kb.append([C.B('👛 Сменить кошелёк', 'p:wal')])
-    kb.append([{'text': '📖 Документация', 'url': C.PUBLIC_URL + '/pay/docs'}, C.B('‹ В меню', 'm:home')])
+    kb.append([{'text': '📖 Документация', 'url': PAY_URL + '/pay/docs'}, C.B('‹ В меню', 'm:home')])
     return text, kb
 
 BACK = lambda: [[C.B('‹ Starlify Pay', 'p:home')]]
