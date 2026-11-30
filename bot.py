@@ -821,6 +821,7 @@ def on_message(m):
     if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
     if cmd == '/receive': return receive(u, chat)
     if cmd == '/pay': return send(chat, *pay.scr_pay(u))
+    if cmd == '/spcredit' and is_admin(u): return pay.balance_credit(chat, text.split()[1:])
     if cmd == '/download': t, kb = scr_download(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
     if cmd == '/list': t, kb = scr_addrs(u); return send(chat, t, kb)

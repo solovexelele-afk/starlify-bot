@@ -23,6 +23,7 @@ class PayError(Exception): pass
 
 import projects  # noqa: E402  (использует этот модуль)
 import balance   # noqa: E402
+import web       # noqa: E402
 
 def init(core):
     global C, H, D
@@ -166,7 +167,7 @@ def create_invoice(mc, p):
     wallet, nofee = mc['wallet'], 0
     pid = mc.get('project')
     if pid and asset == 'TON' and balance.enabled() and bool(test) == balance.TEST and balance._mode(pid) == 'balance':
-        wallet, nofee = balance.raw_address(pid), 1
+        wallet, nofee = balance.pool_address(), 1
     D.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet, project, nofee) '
              "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)",
              (iid, mc['tg_id'], wallet, asset, sym, dec, str(units), str(p.get('description') or '')[:300],
@@ -188,7 +189,7 @@ def match(inv, events):
                 if t and str((t.get('jetton') or {}).get('address', '')).lower() != inv['asset']: t = None
             if not t or str((t.get('recipient') or {}).get('address', '')).lower() != inv['wallet']: continue
             if str(t.get('comment') or '').strip() != comment(inv['id']) or int(t.get('amount') or 0) < need: continue
-            return (t.get('sender') or {}).get('address'), ev.get('event_id')
+            return (t.get('sender') or {}).get('address'), ev.get('event_id'), int(t.get('amount') or 0)
     return None
 
 def check_payments():
@@ -202,6 +203,9 @@ def check_payments():
         for inv in map(_row, rows):
             hit = match(inv, events)
             if hit:
+                if inv['nofee'] and inv['project']:     # деньги пришли на общий кошелёк: записываем проекту
+                    if not balance.enabled() or bool(inv['testnet']) != balance.TEST: continue
+                    balance.credit(f'inv:{inv["id"]}', inv['project'], hit[2])
                 D.run("UPDATE invoices SET status='paid', paid_at=?, payer=?, tx=?, hook_state=1, hook_next=0 WHERE id=? AND status='active'",
                          (C.now(), (hit[0] or '').lower(), hit[1], inv['id']))
                 paid += 1
@@ -250,6 +254,8 @@ def watcher():
         except Exception as e: C.log('pay error', repr(e))
         try: send_hooks()
         except Exception as e: C.log('hook error', repr(e))
+        try: balance.scan()
+        except Exception as e: C.log('deposit error', repr(e))
         try: balance.check()
         except Exception as e: C.log('withdraw error', repr(e))
         time.sleep(6)
@@ -290,6 +296,8 @@ def handle(h, post):
     u = urlparse(h.path)
     if not u.path.startswith('/pay/'): return False
     parts = u.path[5:].split('/')
+    if post and parts[0] == 'web' and len(parts) == 2:
+        web.handle(h, parts[1]); return True
     if parts[0] == 'api' and len(parts) == 2:
         params = {k: v[0] for k, v in parse_qs(u.query).items()}
         if post:
@@ -539,6 +547,16 @@ def on_input(u, chat, kind, text, state=None):
         D.run('UPDATE merchants SET webhook=? WHERE tg_id=?', (url, u['id']))
         return C.send(chat, 'Вебхук сохранён ✅' if url else 'Вебхук убран', BACK())
     return make_invoice(chat, dict(m, test=kind == 'pay_test'), text, BACK())
+
+def balance_credit(chat, args):
+    """Админ зачисляет перевод без правильного комментария: /spcredit <event_id> <номер проекта>."""
+    if len(args) != 2 or not re.fullmatch(r'[0-9a-f]{64}', args[0]) or not projects.get(args[1]) or not balance.enabled():
+        return C.send(chat, 'Формат: <code>/spcredit ID_события номер_проекта</code>')
+    try: event = C.tonapi(f'/v2/events/{args[0]}', True) if balance.TEST else C.tonapi(f'/v2/events/{args[0]}')
+    except Exception: return C.send(chat, 'Событие не найдено')
+    if event.get('in_progress'): return C.send(chat, 'Перевод ещё не завершён')
+    done = balance.credit_deposit(event, args[1])
+    return C.send(chat, f'Зачислено: {balance.fmt(sum(a for _, a in done))} GRAM' if done else 'Нечего зачислять: уже учтено или перевод не на кошелёк сервиса')
 
 def make_invoice(chat, mc, text, back):
     parts = text.split(maxsplit=2) or ['']

@@ -1,10 +1,11 @@
 """Starlify Pay: баланс проекта, копилка и вывод.
 
-У каждого проекта свой кошелёк V4R2. Ключ выводится из PAY_MASTER_SEED, сети и номера проекта и нигде
-не хранится. Кто знает PAY_MASTER_SEED, тот управляет всеми балансами; без него деньги не достать.
-Пока PAY_BALANCE_NET не равен mainnet, всё работает только в тестовой сети.
+Один общий кошелёк сервиса (V4R2) для всех проектов, а сколько денег у каждого, считает база (таблица ledger).
+Ключ кошелька выводится из PAY_MASTER_SEED и сети и нигде не хранится. Кто знает PAY_MASTER_SEED, тот
+управляет всеми деньгами; без него их не достать. Сеть основная, PAY_BALANCE_NET=testnet включает тестовую.
+Пополнение узнаётся по комментарию SPD-<номер проекта>.
 """
-import base64, hashlib, hmac, os, secrets, threading
+import base64, hashlib, hmac, os, re, secrets, threading
 from decimal import Decimal, ROUND_DOWN
 
 import requests
@@ -12,12 +13,12 @@ import requests
 import pay, projects
 
 SEED = os.environ.get('PAY_MASTER_SEED', '').strip()
-NET = 'mainnet' if os.environ.get('PAY_BALANCE_NET', '').strip().lower() == 'mainnet' else 'testnet'
+NET = 'testnet' if os.environ.get('PAY_BALANCE_NET', '').strip().lower() == 'testnet' else 'mainnet'
 TEST = NET == 'testnet'
 NANO = 10 ** 9
 MIN_WITHDRAW = NANO // 10          # 0.1 GRAM
 FEE_PERCENT = 1                    # комиссия сервиса с вывода
-GAS = 15_000_000                   # запас на комиссию сети: 0.015 GRAM
+GAS = 10_000_000                   # комиссия сети за вывод, списывается с проекта: 0.01 GRAM
 TTL = 120                          # столько секунд сеть может принять подписанный вывод
 WALLET_ID = 698983191
 ACTS = ('bal', 'wd', 'wdok', 'jarin', 'jarout', 'mode', 'wds')
@@ -33,12 +34,15 @@ def init():
         except Exception: pass
     pay.D.run("""CREATE TABLE IF NOT EXISTS withdrawals (id TEXT PRIMARY KEY, project TEXT, net TEXT, by_id BIGINT, dest TEXT,
                  amount BIGINT, fee BIGINT, seqno BIGINT, status TEXT, created BIGINT, valid_until BIGINT, active TEXT UNIQUE)""")
+    # все движения денег проектов; ref не даёт зачесть одно и то же дважды
+    pay.D.run('CREATE TABLE IF NOT EXISTS ledger (ref TEXT PRIMARY KEY, project TEXT, net TEXT, delta BIGINT, at BIGINT)')
+    pay.D.run('CREATE TABLE IF NOT EXISTS pay_kv (k TEXT PRIMARY KEY, v BIGINT)')
 
-# ---------------------------------------------------------------- кошелёк проекта
-def _signing_key(pid):
+# ---------------------------------------------------------------- общий кошелёк
+def _signing_key():
     from nacl.signing import SigningKey
     if not enabled(): raise pay.PayError('Балансы выключены')
-    return SigningKey(hmac.new(SEED.encode(), f'starlify-pay:v1:{NET}:{pid}'.encode(), hashlib.sha256).digest())
+    return SigningKey(hmac.new(SEED.encode(), f'starlify-pay:pool:v1:{NET}'.encode(), hashlib.sha256).digest())
 
 def _state_init(public_key):
     from pytoniq_core import Cell, begin_cell
@@ -47,8 +51,8 @@ def _state_init(public_key):
     data = begin_cell().store_uint(0, 32).store_uint(WALLET_ID, 32).store_bytes(public_key).store_bit(0).end_cell()
     return begin_cell().store_uint(0b00110, 5).store_ref(code).store_ref(data).end_cell()
 
-def raw_address(pid):
-    return '0:' + _state_init(bytes(_signing_key(pid).verify_key)).hash.hex()
+def pool_address():
+    return '0:' + _state_init(bytes(_signing_key().verify_key)).hash.hex()
 
 def show_address(raw):
     """Адрес без отскока (UQ… / 0Q… в тестовой сети): на пустой кошелёк перевод не вернётся назад."""
@@ -56,10 +60,10 @@ def show_address(raw):
     body = bytes([0x51 | (0x80 if TEST else 0), int(wc) & 0xFF]) + bytes.fromhex(h)
     return base64.urlsafe_b64encode(body + pay.C._crc16(body)).decode()
 
-def build(pid, seqno, valid_until, transfers):
+def build(seqno, valid_until, transfers):
     """Подписанное внешнее сообщение. transfers: [(raw_адрес, нанотоны, комментарий)]"""
     from pytoniq_core import Address, begin_cell
-    key = _signing_key(pid)
+    key = _signing_key()
     body = begin_cell().store_uint(WALLET_ID, 32).store_uint(valid_until, 32) \
         .store_uint(seqno, 32).store_uint(0, 8)
     for dest, amount, comment in transfers:
@@ -71,7 +75,7 @@ def build(pid, seqno, valid_until, transfers):
     unsigned = body.end_cell()
     signature = key.sign(unsigned.hash).signature
     signed = begin_cell().store_bytes(signature).store_slice(unsigned.begin_parse()).end_cell()
-    external = begin_cell().store_uint(0b10, 2).store_uint(0, 2).store_address(Address(raw_address(pid))).store_coins(0)
+    external = begin_cell().store_uint(0b10, 2).store_uint(0, 2).store_address(Address(pool_address())).store_coins(0)
     if seqno == 0:        # первый вывод одновременно разворачивает кошелёк
         external.store_bit(1).store_bit(1).store_ref(_state_init(bytes(key.verify_key)))
     else:
@@ -105,26 +109,94 @@ def parse_amount(text):
 
 def _jar_col(): return 'jar_test' if TEST else 'jar_main'
 def jar(pid): return int(pay.D.one(f'SELECT COALESCE({_jar_col()},0) FROM projects WHERE id=?', (pid,))[0])
-def pending(pid): return pay.D.one('SELECT id FROM withdrawals WHERE active=?', (f'{pid}:{NET}',))
+def total(pid): return int(pay.D.one('SELECT COALESCE(SUM(delta),0) FROM ledger WHERE project=? AND net=?', (pid, NET))[0])
+def owed(): return int(pay.D.one('SELECT COALESCE(SUM(delta),0) FROM ledger WHERE net=?', (NET,))[0])
+def available(pid): return total(pid) - jar(pid)
+def pending(pid): return pay.D.one("SELECT id FROM withdrawals WHERE project=? AND net=? AND status='sent'", (pid, NET))
+def deposit_comment(pid): return f'SPD-{pid}'
+
+def credit(ref, pid, delta):
+    """Записывает движение денег один раз. False — такое уже записано."""
+    ref = f'{NET}:{ref}'
+    if pay.D.one('SELECT 1 FROM ledger WHERE ref=?', (ref,)): return False
+    try: pay.D.run('INSERT INTO ledger (ref, project, net, delta, at) VALUES (?,?,?,?,?)', (ref, pid, NET, int(delta), pay.C.now()))
+    except Exception:
+        if pay.D.one('SELECT 1 FROM ledger WHERE ref=?', (ref,)): return False
+        raise
+    return True
 
 def move_jar(pid, amount, into):
     with _lock:
-        if pending(pid): raise pay.PayError('Дождись завершения вывода')
         have = jar(pid)
         if into:
-            free = account(raw_address(pid))[0] - have
-            if amount > free: raise pay.PayError(f'Свободно только {fmt(max(free, 0))} GRAM')
+            if amount > available(pid): raise pay.PayError(f'Свободно только {fmt(max(available(pid), 0))} GRAM')
         elif amount > have: raise pay.PayError(f'В копилке только {fmt(have)} GRAM')
         pay.D.run(f'UPDATE projects SET {_jar_col()}=? WHERE id=?', (have + amount if into else have - amount, pid))
 
+# ---------------------------------------------------------------- пополнения
+def incoming(event):
+    """Переводы на общий кошелёк из события: [(номер_действия, сумма, комментарий, отправитель)]"""
+    pool = pool_address(); out = []
+    for i, a in enumerate(event.get('actions', [])):
+        t = a.get('TonTransfer')
+        if a.get('status') != 'ok' or not t or str((t.get('recipient') or {}).get('address', '')).lower() != pool: continue
+        if str((t.get('sender') or {}).get('address', '')).lower() == pool: continue
+        out.append((i, int(t.get('amount') or 0), str(t.get('comment') or '').strip(), (t.get('sender') or {}).get('address')))
+    return out
+
+def credit_deposit(event, only_project=None):
+    """Зачисляет переводы из события. only_project — ручное зачисление админом, комментарий не нужен."""
+    done = []
+    for i, amount, comment, _ in incoming(event):
+        m = re.fullmatch(r'SPD-([0-9a-f]{8})', comment, re.I)
+        pid = only_project or (m.group(1).lower() if m else None)
+        if comment.startswith('SP-'):        # оплата счёта зачисляется вместе со счётом
+            inv = pay.get_invoice(comment[3:])
+            if inv and inv['nofee'] and inv['tx'] == event.get('event_id'): continue
+        p = projects.get(pid) if pid else None
+        if p and amount > 0 and credit(f'dep:{event.get("event_id")}:{i}', pid, amount):
+            done.append((p, amount))
+    return done
+
+def scan():
+    """Новые поступления на общий кошелёк, от последней просмотренной операции."""
+    if not enabled(): return
+    key = f'lt:{NET}'; row = pay.D.one('SELECT v FROM pay_kv WHERE k=?', (key,)); seen = int(row[0]) if row else 0
+    events, before = [], ''
+    for _ in range(20):
+        page = _api(f'/v2/accounts/{pool_address()}/events?limit=100{before}').get('events', [])
+        events += [e for e in page if int(e.get('lt') or 0) > seen]
+        if len(page) < 100 or int(page[-1].get('lt') or 0) <= seen: break
+        before = f'&before_lt={page[-1]["lt"]}'
+    unfinished = [int(e.get('lt') or 0) for e in events if e.get('in_progress')]
+    for event in reversed(events):
+        if event.get('in_progress'): continue
+        for p, amount in credit_deposit(event):
+            pay.C.send(p['owner'], f'💰 Пополнение «{pay.H(p["name"])}»: {fmt(amount)} GRAM' + (' (тест)' if TEST else ''))
+    done = [int(e.get('lt') or 0) for e in events if not e.get('in_progress')]
+    newest = min(unfinished) - 1 if unfinished else max(done, default=seen)
+    if newest > seen:
+        if row: pay.D.run('UPDATE pay_kv SET v=? WHERE k=?', (newest, key))
+        else: pay.D.run('INSERT INTO pay_kv (k, v) VALUES (?,?)', (key, newest))
+
+# ---------------------------------------------------------------- вывод
 def quote(pid, amount):
-    """Проверяет сумму и возвращает (получит, комиссия). amount=None — вывести всё свободное."""
-    free = account(raw_address(pid))[0] - jar(pid) - GAS
+    """Проверяет сумму и возвращает (сумма, получит, комиссия). amount=None — вывести всё свободное."""
+    free = available(pid) - GAS
     amount = free if amount is None else amount
     if amount < MIN_WITHDRAW: raise pay.PayError(f'Минимальный вывод {fmt(MIN_WITHDRAW)} GRAM, доступно {fmt(max(free, 0))}')
-    if amount > free: raise pay.PayError(f'Доступно {fmt(max(free, 0))} GRAM (с учётом комиссии сети)')
+    if amount > free: raise pay.PayError(f'Доступно {fmt(max(free, 0))} GRAM (с учётом комиссии сети {fmt(GAS)})')
     fee = amount * FEE_PERCENT // 100
     return amount, amount - fee, fee
+
+def _cancel(wid, pid, amount):
+    credit(f'refund:{wid}', pid, amount + GAS)
+    pay.D.run("UPDATE withdrawals SET status='failed', active=NULL WHERE id=?", (wid,))
+
+def _alert_admins(text):
+    rows = pay.C.db.run('SELECT tg_id, username, first_name FROM users WHERE username IS NOT NULL', fetch=True)
+    for tg_id, username, _ in rows:
+        if pay.C.is_admin({'username': username}): pay.C.send(tg_id, text)
 
 def withdraw(pid, by_id, dest, amount):
     with _lock:
@@ -132,19 +204,30 @@ def withdraw(pid, by_id, dest, amount):
         if projects.role(p, by_id) not in ('owner', 'admin'): raise pay.PayError('Нет прав на вывод')
         owner = pay.C.db.one('SELECT banned FROM users WHERE tg_id=?', (p['owner'],))
         if (owner and owner[0]) or pay.C.is_banned_raw(dest): raise pay.PayError('Вывод заблокирован')
-        if pending(pid): raise pay.PayError('Предыдущий вывод ещё обрабатывается')
+        if dest == pool_address(): raise pay.PayError('Это адрес самого сервиса')
+        busy = 'Сейчас обрабатывается другой вывод, попробуй через пару минут'
+        if pay.D.one('SELECT 1 FROM withdrawals WHERE active=?', (f'pool:{NET}',)): raise pay.PayError(busy)
         amount, net_amount, fee = quote(pid, amount)
-        seqno = account(raw_address(pid))[1]
         wid = secrets.token_hex(8); until = pay.C.now() + TTL
-        parts = [(dest, net_amount, f'SPW-{wid}')]
-        fee_raw = pay.C.parse_address(pay.FEE_WALLET)
-        if fee and fee_raw: parts.append((fee_raw, fee, f'SPF-{wid}'))
-        cell = build(pid, seqno, until, parts)[0]
-        try:      # уникальное поле active не даёт начать второй вывод даже из другой копии бота
+        try:      # уникальное поле active: кошелёк один, поэтому и вывод в каждый момент один
             pay.D.run('INSERT INTO withdrawals (id, project, net, by_id, dest, amount, fee, seqno, status, created, valid_until, active) '
-                      "VALUES (?,?,?,?,?,?,?,?,'sent',?,?,?)", (wid, pid, NET, by_id, dest, amount, fee, seqno, pay.C.now(), until, f'{pid}:{NET}'))
+                      "VALUES (?,?,?,?,?,?,?,?,'sent',?,?,?)", (wid, pid, NET, by_id, dest, amount, fee, -1, pay.C.now(), until, f'pool:{NET}'))
         except Exception:
-            raise pay.PayError('Предыдущий вывод ещё обрабатывается')
+            raise pay.PayError(busy)
+        try:
+            credit(f'wd:{wid}', pid, -(amount + GAS))          # сначала списываем, потом отправляем
+            if available(pid) < 0: raise pay.PayError('Недостаточно денег на балансе')
+            chain, seqno = account(pool_address())
+            if chain < owed() + amount + GAS:                  # на кошельке меньше, чем должны всем
+                _alert_admins(f'🚨 Starlify Pay: на общем кошельке {fmt(chain)} GRAM, а должны {fmt(owed() + amount + GAS)}. Вывод остановлен.')
+                raise pay.PayError('Вывод временно недоступен, администратор уже уведомлён')
+            parts = [(dest, net_amount, f'SPW-{wid}')]
+            fee_raw = pay.C.parse_address(pay.FEE_WALLET)
+            if fee and fee_raw: parts.append((fee_raw, fee, f'SPF-{wid}'))
+            cell = build(seqno, until, parts)[0]
+            pay.D.run('UPDATE withdrawals SET seqno=? WHERE id=?', (seqno, wid))
+        except Exception:
+            _cancel(wid, pid, amount); raise
     try: broadcast(cell)
     # неизвестно, дошло ли сообщение: оставляем вывод ожидающим, check() разберётся по сети
     except Exception as e: pay.C.log('withdraw broadcast', wid, repr(e))
@@ -153,22 +236,28 @@ def withdraw(pid, by_id, dest, amount):
 def check():
     """Подтверждает выводы по блокчейну. Сам ничего повторно не отправляет."""
     if not enabled(): return
-    rows = pay.D.run("SELECT id, project, by_id, dest, amount, fee, seqno, valid_until FROM withdrawals WHERE status='sent' AND net=?", (NET,), fetch=True)
-    for wid, pid, by_id, dest, amount, fee, seqno, until in rows:
+    rows = pay.D.run("SELECT id, project, by_id, dest, amount, seqno, valid_until FROM withdrawals WHERE status='sent' AND net=?", (NET,), fetch=True)
+    for wid, pid, by_id, dest, amount, seqno, until in rows:
+        if seqno < 0:                 # бот остановился до отправки: в сеть ничего не ушло
+            if pay.C.now() <= until: continue
+            credit(f'wd:{wid}', pid, -(amount + GAS)); _cancel(wid, pid, amount); continue
         try:
-            raw = raw_address(pid)
-            events = _api(f'/v2/accounts/{raw}/events?limit=30').get('events', [])
-            current = account(raw)[1]
+            events = _api(f'/v2/accounts/{pool_address()}/events?limit=100').get('events', [])
+            current = account(pool_address())[1]
         except Exception as e:
             pay.C.log('withdraw check', wid, repr(e)); continue
         sent = any(a.get('status') == 'ok' and (t := a.get('TonTransfer')) and str(t.get('comment') or '') == f'SPW-{wid}'
                    and str((t.get('recipient') or {}).get('address', '')).lower() == dest
                    for ev in events if not ev.get('in_progress') for a in ev.get('actions', []))
-        if sent: status, note = 'done', '✅ Вывод выполнен'
-        elif current <= seqno and pay.C.now() > until + 60: status, note = 'failed', '✖️ Сеть не приняла вывод, деньги на балансе. Попробуй ещё раз'
-        elif current > seqno and pay.C.now() > until + 600: status, note = 'check', '⚠️ Не вижу перевод. Проверь историю кошелька проекта перед новым выводом'
+        if sent:
+            pay.D.run("UPDATE withdrawals SET status='done', active=NULL WHERE id=?", (wid,)); note = '✅ Вывод выполнен'
+        elif current <= seqno and pay.C.now() > until + 180:
+            _cancel(wid, pid, amount); note = '✖️ Сеть не приняла вывод, деньги вернулись на баланс. Попробуй ещё раз'
+        elif current > seqno and pay.C.now() > until + 600:
+            pay.D.run("UPDATE withdrawals SET status='check', active=NULL WHERE id=?", (wid,))
+            note = '⚠️ Не вижу перевод. Деньги пока списаны, администратор проверит вручную'
+            _alert_admins(f'🚨 Starlify Pay: проверь вывод {wid}, проект {pid}, {fmt(amount)} GRAM на {show_address(dest)}')
         else: continue
-        pay.D.run('UPDATE withdrawals SET status=?, active=NULL WHERE id=?', (status, wid))
         p = projects.get(pid)
         for who in {by_id, p['owner']}:     # владелец узнаёт о каждом выводе
             pay.C.send(who, f'{note}\n«{pay.H(p["name"])}»: {fmt(amount)} GRAM' + (' (тест)' if TEST else '')
@@ -183,16 +272,14 @@ def scr_balance(u, p):
     pid = p['id']; r = projects.role(p, u['id'])
     if not enabled():
         return '<b>Баланс проекта</b>\n\nПока выключен.', [[_b('‹ К проекту', f'p:j:o:{pid}')]]
-    raw = raw_address(pid)
-    try: total = account(raw)[0]
-    except Exception: return 'Не получилось узнать баланс, попробуй через минуту.', [[_b('🔄 Обновить', f'p:j:bal:{pid}')], [_b('‹ К проекту', f'p:j:o:{pid}')]]
     saved = jar(pid)
     text = (f'<b>Баланс «{pay.H(p["name"])}»</b>' + ('\n🧪 Тестовая сеть: монеты ничего не стоят, бесплатно в @testgiver_ton_bot' if TEST else '')
-            + f'\n\nДоступно: <b>{fmt(max(total - saved, 0))} GRAM</b>\nВ копилке: {fmt(saved)} GRAM'
+            + f'\n\nДоступно: <b>{fmt(max(total(pid) - saved, 0))} GRAM</b>\nВ копилке: {fmt(saved)} GRAM'
             + (f'\n⏳ Вывод обрабатывается' if pending(pid) else '')
-            + f'\n\nПополнить — отправь GRAM на адрес проекта:\n<code>{show_address(raw)}</code>'
+            + f'\n\nПополнить — отправь GRAM на адрес сервиса:\n<code>{show_address(pool_address())}</code>'
+            + f'\nс комментарием (обязательно):\n<code>{deposit_comment(pid)}</code>'
             + f'\n\nОплаты по счетам идут: {"на этот баланс (без комиссии)" if _mode(pid) == "balance" else "на кошелёк проекта"}'
-            + f'\nВывод от {fmt(MIN_WITHDRAW)} GRAM, комиссия сервиса {FEE_PERCENT}% и комиссия сети.\nДеньги на балансе хранит сервис.')
+            + f'\nВывод от {fmt(MIN_WITHDRAW)} GRAM, комиссия сервиса {FEE_PERCENT}% и комиссия сети {fmt(GAS)}.\nДеньги на балансе хранит сервис.')
     kb = []
     if r in ('owner', 'admin'): kb.append([_b('➖ Вывести', f'p:j:wd:{pid}'), _b('🐷 В копилку', f'p:j:jarin:{pid}')])
     if r == 'owner':
@@ -238,7 +325,7 @@ def on_input(u, chat, kind, text, p):
         parts = text.split()
         dest = pay.C.parse_address(parts[0]) if len(parts) == 2 else None
         if not dest: raise pay.PayError('Нужны адрес и сумма через пробел')
-        if dest == raw_address(pid): raise pay.PayError('Это адрес самого проекта')
+        if dest == pool_address(): raise pay.PayError('Это адрес самого сервиса')
         amount, receive, fee = quote(pid, None if parts[1].lower() in ('все', 'всё', 'all') else parse_amount(parts[1]))
     except pay.PayError as e: return send(chat, pay.H(str(e)), _back(pid))
     except Exception as e:
@@ -248,4 +335,4 @@ def on_input(u, chat, kind, text, p):
     _drafts[token] = {'pid': pid, 'by': u['id'], 'dest': dest, 'amount': amount, 'until': pay.C.now() + 600}
     return send(chat, f'<b>Проверь вывод</b>' + (' (тест)' if TEST else '') + f'\n\nАдрес: <code>{show_address(dest)}</code>\n'
                 f'Списываю: {fmt(amount)} GRAM\nКомиссия сервиса {FEE_PERCENT}%: {fmt(fee)} GRAM\nПридёт: <b>{fmt(receive)} GRAM</b>\n'
-                'Комиссия сети спишется с баланса отдельно.', [[_b('✅ Подтвердить', f'p:j:wdok:{pid}:{token}')]] + _back(pid))
+                f'Комиссия сети {fmt(GAS)} GRAM спишется отдельно.', [[_b('✅ Подтвердить', f'p:j:wdok:{pid}:{token}')]] + _back(pid))
