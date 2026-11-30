@@ -306,40 +306,61 @@ def invoice_page(inv):
     amount = f'{p["amount"]} {p["currency"]}'
     seller = seller_name(inv['tg_id'])
     test = bool(inv['testnet'])
-    head = ('<div class="card"><p><b>🧪 ТЕСТОВАЯ СЕТЬ</b><br><span class="m">Плати только тестовыми монетами из @testgiver_ton_bot. Настоящие деньги не отправляй.</span></p></div>' if test else '') + \
-        (f'<div class="card"><p class="m">Счёт Starlify Pay' + (f' · {H(seller)}' if seller else '') + f'</p><h1>{H(amount)}</h1>'
-            + (f'<p>{H(inv["description"])}</p>' if inv['description'] else ''))
-    if inv['status'] != 'active' or C.now() > inv['expires']:
-        done = inv['status'] == 'paid'
-        body = head + f'<p><b>{"✅ Оплачено" if done else "Срок счёта истёк"}</b></p>' + (
-            f'<a class="btn" href="{H(inv["success_url"])}">Вернуться в магазин</a>' if done and inv['success_url'] else '') + '</div>'
-        return _html('Счёт', body)
+    done = inv['status'] == 'paid'
+    open_ = inv['status'] == 'active' and C.now() <= inv['expires']
+    fact = lambda k, v, i='': f'<div><dt>{k}</dt><dd{i}>{v}</dd></div>'
+    head = (f'<header><img src="https://starlify.xyz/emblem-96.png" alt="" width="28" height="28">Starlify Pay</header>'
+            + ('<p class="warn">Тестовая сеть. Плати только монетами из @testgiver_ton_bot.</p>' if test else '')
+            + f'<h1>{H(p["amount"])} <small>{H(p["currency"])}</small></h1>'
+            + (f'<p class="what">{H(inv["description"])}</p>' if inv['description'] else ''))
+    facts = fact('Получатель', H(seller)) if seller else ''
+    if fee: facts += fact('Комиссия 0,1%, уже в сумме', f'{H(p["fee"])} {H(p["currency"])}')
+    if not open_:
+        body = head + '<dl>' + facts + fact('Статус', 'Оплачен' if done else 'Срок истёк') + '</dl>' + (
+            f'<div class="act"><a class="btn" href="{H(inv["success_url"])}">Вернуться в магазин</a></div>' if done and inv['success_url'] else '')
+        return _html('Счёт', body, INV_CSS)
     q = f'amount={u}&text={comment(inv["id"])}' + ('' if inv['asset'] == 'TON' else f'&jetton={C.friendly(inv["asset"])}')
     link = f'ton://transfer/{to}?{q}'
     buf = io.BytesIO(); segno.make(link, error='m').save(buf, kind='png', scale=6, border=2)
     qr = base64.b64encode(buf.getvalue()).decode()
-    row = lambda k, v: f'<div class="row"><div><span class="m">{k}</span><br><code>{H(v)}</code></div><button class="alt" data-c="{H(v)}">Копировать</button></div>'
-    body = head + (f'<p class="m">Из них комиссия сервиса 0,1%: {H(p["fee"])} {H(p["currency"])}</p>' if fee else '') + \
-        '<p class="m" id="left"></p></div><div class="card">' + \
-        f'<a class="btn" style="margin:0" href="{H(wallet_link(inv["id"]))}">Оплатить с баланса Starlify</a><p class="m">или подключи другой кошелёк</p><div id="tc"></div><button id="pay" disabled>Сначала подключи кошелёк</button><p class="m" id="msg"></p></div>' + \
-        f'<div class="card"><details><summary>Оплатить переводом вручную</summary><img src="data:image/png;base64,{qr}" alt="QR для оплаты">' + \
-        row('Сумма', p['amount']) + row('Адрес', to) + row('Комментарий (обязательно)', comment(inv['id'])) + \
+    row = lambda k, v: f'<div class="copy"><div><span>{k}</span><code>{H(v)}</code></div><button data-c="{H(v)}">Копировать</button></div>'
+    body = head + '<dl>' + facts + fact('Действует', '', ' id="left"') + '</dl>' + \
+        '<details><summary>Перевести вручную</summary>' + \
+        row('Сумма', p['amount']) + row('Адрес', to) + row('Комментарий, обязательно', comment(inv['id'])) + \
         (row('Токен', p['token_address']) if p['token_address'] else '') + \
-        ('' if test else f'<a class="btn alt" href="{H(link)}">Открыть в кошельке</a>') + '</details></div>'
+        f'<img class="qr" src="data:image/png;base64,{qr}" alt="QR для оплаты">' + \
+        ('' if test else f'<a class="link" href="{H(link)}">Открыть в приложении кошелька</a>') + '</details>' + \
+        f'<div class="act"><p id="msg" role="status"></p><a class="btn" href="{H(wallet_link(inv["id"]))}">Оплатить в Starlify</a>' + \
+        '<button class="btn ghost" id="pay">Другой кошелёк</button><button class="link" id="off" hidden>Отключить кошелёк</button></div>'
     data = {'id': inv['id'], 'asset': inv['asset'], 'to': to, 'main': str(u - fee), 'fee': str(fee),
             'feeTo': FEE_WALLET, 'comment': comment(inv['id']), 'expires': inv['expires'], 'manifest': PAY_URL + '/pay/manifest.json',
-            'wallet': C.WALLET_URL, 'network': '-3' if test else '-239'}
+            'wallet': C.WALLET_URL, 'network': '-3' if test else '-239', 'label': f'Оплатить {amount}'}
     js = json.dumps(data).replace('<', '\\u003c')
-    return _html('Оплата ' + amount, body + SCRIPTS + f'<script>const D={js};{PAY_JS}</script>')
+    return _html('Оплата ' + amount, body + SCRIPTS + f'<script>const D={js};{PAY_JS}</script>', INV_CSS)
+
+INV_CSS = """*{box-sizing:border-box;margin:0}body{background:#141415;color:#ededed;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:420px;min-height:100vh;min-height:100dvh;margin:0 auto;padding:20px 20px 24px;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:10px;font-weight:600}h1{font-size:48px;line-height:1.1;font-weight:600;letter-spacing:-.03em;margin-top:48px;overflow-wrap:anywhere}
+h1 small{font-size:22px;font-weight:500;letter-spacing:0;color:#85858b}.what{color:#a1a1a6;margin-top:8px;overflow-wrap:anywhere}.warn{margin-top:16px;color:#f5c451}
+dl{margin-top:32px}dl div{display:flex;justify-content:space-between;gap:16px;padding:14px 0;border-top:1px solid #29292c}dt{color:#85858b}dd{text-align:right;overflow-wrap:anywhere}
+details{border-top:1px solid #29292c;border-bottom:1px solid #29292c}summary{cursor:pointer;padding:14px 0;list-style:none;display:flex;justify-content:space-between}
+summary::-webkit-details-marker{display:none}summary::after{content:"+";color:#85858b}details[open] summary::after{content:"\\2212"}
+.copy{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 0}.copy span{display:block;font-size:13px;color:#85858b}code{font-size:13px;overflow-wrap:anywhere}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}.copy button{color:#a1a1a6;font-size:13px;padding:8px 0}
+.qr{display:block;width:180px;margin:12px auto;border-radius:8px}.link{display:block;width:100%;text-align:center;color:#a1a1a6;padding:12px 0;text-decoration:none;font-size:14px}[hidden]{display:none}
+.act{margin-top:auto;padding-top:24px}#msg{text-align:center;color:#a1a1a6;font-size:14px;margin-bottom:12px}#msg:empty{display:none}
+.btn{display:block;width:100%;min-height:52px;line-height:50px;text-align:center;text-decoration:none;font-weight:600;border-radius:14px;border:1px solid #ededed;background:#ededed;color:#141415}
+.btn+.btn{margin-top:8px}.btn.ghost{background:none;color:#ededed;border-color:#3a3a3e;overflow:hidden}.btn:disabled{opacity:.5}"""
 
 PAY_JS = r"""
 const $=s=>document.querySelector(s), msg=t=>$('#msg').textContent=t;
-document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.c).then(()=>b.textContent='Готово'));
-const tick=()=>{const s=D.expires-Math.floor(Date.now()/1000);$('#left').textContent=s>0?'Действует ещё '+(s>3600?Math.floor(s/3600)+' ч ':'')+Math.floor(s%3600/60)+' мин':'Срок счёта истёк'};tick();setInterval(tick,15000);
+document.querySelectorAll('button[data-c]').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.c).then(()=>b.textContent='Готово'));
+const tick=()=>{const s=D.expires-Math.floor(Date.now()/1000);$('#left').textContent=s>0?'ещё '+(s>3600?Math.floor(s/3600)+' ч ':'')+Math.floor(s%3600/60)+' мин':'срок истёк'};tick();setInterval(tick,15000);
 setInterval(()=>fetch('/pay/status/'+D.id).then(r=>r.json()).then(r=>{if(r.status!=='active')location.reload()}).catch(()=>{}),5000);
-const ui=new TON_CONNECT_UI.TonConnectUI({manifestUrl:D.manifest,buttonRootId:'tc'});
+const ui=new TON_CONNECT_UI.TonConnectUI({manifestUrl:D.manifest});
 ui.uiOptions={walletsListConfiguration:{includeWallets:[{appName:'starlify',name:'Starlify',imageUrl:D.wallet+'icon-192.png',aboutUrl:'https://starlify.xyz',universalLink:D.wallet,bridgeUrl:'https://bridge.tonapi.io/bridge',platforms:['ios','android','windows','linux','macos','chrome']}]}};
-ui.onStatusChange(w=>{$('#pay').disabled=!w;$('#pay').textContent=w?'Оплатить':'Сначала подключи кошелёк'});
+const label=w=>{$('#pay').disabled=false;$('#pay').textContent=w?D.label:'Другой кошелёк';$('#off').hidden=!w};
+ui.onStatusChange(label);$('#off').onclick=()=>ui.disconnect();
 const b64=async c=>TonWeb.utils.bytesToBase64(await c.toBoc({idx:false}));
 const text=()=>{const c=new TonWeb.boc.Cell();c.bits.writeUint(0,32);c.bits.writeString(D.comment);return c};
 async function messages(){
@@ -354,16 +375,16 @@ async function messages(){
     if(main){c.bits.writeBit(1);c.refs.push(text())}else c.bits.writeBit(0);
     return{address:jw,amount:'50000000',payload:await b64(c)}}));
 }
-$('#pay').onclick=async()=>{$('#pay').disabled=true;msg('');
+$('#pay').onclick=async()=>{if(!ui.connected)return ui.openModal();$('#pay').disabled=true;msg('');
   try{await ui.sendTransaction({validUntil:Math.min(D.expires,Math.floor(Date.now()/1000)+600),network:D.network,messages:await messages()});msg('Отправлено. Жду подтверждения сети…');$('#pay').textContent='Проверяю оплату…'}
   catch(e){$('#pay').disabled=false;msg(/reject|cancel|abort/i.test(e.message)?'Оплата отменена':e.message||'Не получилось')}};
 """
 
 SCRIPTS = ('<script src="https://cdn.jsdelivr.net/npm/tonweb@0.0.66/dist/tonweb.js" integrity="sha384-KZ9iM9JqTC8JCLaVPv/PkC5yCO2FJ4qykQ6jhXY565xW86rtPEZgqcLfEWMtqQmT" crossorigin="anonymous"></script><script src="https://cdn.jsdelivr.net/npm/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js" integrity="sha384-ej0rYqvkb978ljOWDi1iAt5spb5B7sRdf1g8Hii30vS72XLjxoCPCmx5seE7s05g" crossorigin="anonymous"></script>')
 
-def _html(title, body):
+def _html(title, body, css=None):
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<meta name="robots" content="noindex"><title>{H(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>')
+            f'<meta name="robots" content="noindex"><title>{H(title)}</title><style>{css or CSS}</style></head><body><main>{body}</main></body></html>')
 
 def docs_page():
     base = PAY_URL + '/pay/api'
