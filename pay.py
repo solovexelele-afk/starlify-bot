@@ -255,6 +255,7 @@ def handle(h, post):
     if parts == ['docs']: _out(h, 200, docs_page().encode(), 'text/html; charset=utf-8'); return True
     inv = get_invoice(parts[1]) if len(parts) == 2 else None
     if inv and parts[0] == 'i': _out(h, 200, invoice_page(inv).encode(), 'text/html; charset=utf-8')
+    elif inv and parts[0] == 'info': _json(h, 200, info(inv))
     elif inv and parts[0] == 'status': _json(h, 200, {'status': inv['status']})
     elif inv and parts[0] == 'jwallet' and inv['asset'] != 'TON':
         owner = C.parse_address((parse_qs(u.query).get('owner') or [''])[0])
@@ -276,13 +277,24 @@ button:disabled{opacity:.5}.alt{background:#e8e8ed;color:#1d1d1f}#tc{display:fle
 .row code{overflow-wrap:anywhere}.row button{width:auto;margin:0;padding:8px 12px;font-size:13px}img{width:200px;max-width:100%}summary{cursor:pointer;color:#0071e3}
 @media(prefers-color-scheme:dark){body{background:#000;color:#f5f5f7}.card{background:#1c1c1e}.alt{background:#2c2c2e;color:#f5f5f7}.row{border-color:#38383a}img{border-radius:12px}}"""
 
+def seller_name(tg_id):
+    r = C.db.one('SELECT username, first_name FROM users WHERE tg_id=?', (tg_id,))
+    return ('@' + r[0]) if r and r[0] else (r[1] if r else '') or ''
+
+def info(inv):
+    u = int(inv['units']); fee = fee_units(u, inv['asset'])
+    status = 'expired' if inv['status'] == 'active' and C.now() > inv['expires'] else inv['status']
+    return {'status': status, 'expires': inv['expires'], 'currency': inv['symbol'], 'asset': inv['asset'], 'decimals': inv['decimals'],
+            'main': str(u - fee), 'fee': str(fee), 'fee_to': FEE_WALLET, 'to': C.friendly(inv['wallet']), 'comment': comment(inv['id']),
+            'description': inv['description'] or '', 'seller': seller_name(inv['tg_id'])}
+
+def wallet_link(iid): return f'{C.WALLET_URL}?invoice={iid}'
+
 def invoice_page(inv):
     import segno
     p = public(inv); u = int(inv['units']); fee = fee_units(u, inv['asset']); to = C.friendly(inv['wallet'])
     amount = f'{p["amount"]} {p["currency"]}'
-    m = merchant(inv['tg_id'])
-    who = C.db.one('SELECT username, first_name FROM users WHERE tg_id=?', (m['tg_id'],)) if m else None
-    seller = ('@' + who[0]) if who and who[0] else (who[1] if who else '') or ''
+    seller = seller_name(inv['tg_id'])
     head = (f'<div class="card"><p class="m">Счёт Starlify Pay' + (f' · {H(seller)}' if seller else '') + f'</p><h1>{H(amount)}</h1>'
             + (f'<p>{H(inv["description"])}</p>' if inv['description'] else ''))
     if inv['status'] != 'active' or C.now() > inv['expires']:
@@ -296,7 +308,8 @@ def invoice_page(inv):
     qr = base64.b64encode(buf.getvalue()).decode()
     row = lambda k, v: f'<div class="row"><div><span class="m">{k}</span><br><code>{H(v)}</code></div><button class="alt" data-c="{H(v)}">Копировать</button></div>'
     body = head + (f'<p class="m">Из них комиссия сервиса 0,1%: {H(p["fee"])} {H(p["currency"])}</p>' if fee else '') + \
-        '<p class="m" id="left"></p></div><div class="card"><div id="tc"></div><button id="pay" disabled>Сначала подключи кошелёк</button><p class="m" id="msg"></p></div>' + \
+        '<p class="m" id="left"></p></div><div class="card">' + \
+        f'<a class="btn" style="margin:0" href="{H(wallet_link(inv["id"]))}">Оплатить с баланса Starlify</a><p class="m">или подключи другой кошелёк</p><div id="tc"></div><button id="pay" disabled>Сначала подключи кошелёк</button><p class="m" id="msg"></p></div>' + \
         f'<div class="card"><details><summary>Оплатить переводом вручную</summary><img src="data:image/png;base64,{qr}" alt="QR для оплаты">' + \
         row('Сумма', p['amount']) + row('Адрес', to) + row('Комментарий (обязательно)', comment(inv['id'])) + \
         (row('Токен', p['token_address']) if p['token_address'] else '') + \
@@ -398,7 +411,8 @@ def show_invoice(chat, iid):
     if not inv: return C.send(chat, 'Счёт не найден', [[C.B('‹ В меню', 'm:home')]])
     p = public(inv)
     st = {'active': 'ждёт оплаты', 'paid': 'оплачен ✅', 'expired': 'просрочен'}[inv['status']]
-    kb = [[{'text': '💳 Оплатить', 'web_app': {'url': p['pay_url']}, 'style': 'success'}]] if inv['status'] == 'active' else []
+    kb = [[{'text': '💼 Оплатить из Starlify', 'web_app': {'url': wallet_link(iid)}, 'style': 'success'}],
+          [{'text': '🔗 Другим кошельком', 'web_app': {'url': p['pay_url']}}]] if inv['status'] == 'active' else []
     return C.send(chat, f'🧾 <b>Счёт на {p["amount"]} {H(p["currency"])}</b>' + (f'\n«{H(p["description"])}»' if p['description'] else '') + f'\nСтатус: {st}', kb or None)
 
 def callback(cq, u, chat, mid, data):
