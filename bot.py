@@ -63,7 +63,7 @@ class DB:
                     device TEXT, ip TEXT, tg_id BIGINT, bal REAL, at BIGINT)""")
         try: self.run('CREATE INDEX IF NOT EXISTS idx_logins_raw ON logins (raw, id)')
         except Exception: pass
-        for col, ddl in (('notify', 'INTEGER DEFAULT 1'), ('scam_alerts', 'INTEGER DEFAULT 0'), ('min_ton', 'REAL DEFAULT 0'), ('out_alerts', 'INTEGER DEFAULT 1'), ('lang', 'TEXT')):
+        for col, ddl in (('notify', 'INTEGER DEFAULT 1'), ('scam_alerts', 'INTEGER DEFAULT 0'), ('min_ton', 'REAL DEFAULT 0'), ('out_alerts', 'INTEGER DEFAULT 1'), ('entered', 'INTEGER DEFAULT 0'), ('lang', 'TEXT')):
             try: self.run(f'ALTER TABLE users ADD COLUMN {col} {ddl}')
             except Exception: pass
         for col, ddl in (('device', 'TEXT'), ('ip', 'TEXT'), ('bal', 'REAL')):
@@ -295,6 +295,7 @@ pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 
 # ---------------------------------------------------------------- экраны пользователя
 def scr_home(u):
+    if locked(u): return scr_gate()
     a = user_addrs(u['id'])
     text = (f'<b>Starlify Wallet</b>\n\n'
             f'TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.\n\n'
@@ -462,6 +463,10 @@ def outgoing_from_event(ev, raw):
 
 # ---------------------------------------------------------------- английский язык
 EN = [
+ ('Бот открывается после входа в кошелёк.', 'The bot unlocks after you sign in to the wallet.'),
+ ('1. Нажми «Открыть кошелёк»', '1. Tap “Open wallet”'), ('2. Создай кошелёк или войди в свой', '2. Create a wallet or import yours'),
+ ('3. Вернись сюда: всё заработает само', '3. Come back here: everything starts working'),
+ ('24 слова боту присылать не нужно', 'Never send your 24 words to the bot'), ('Я вошёл', 'I signed in'),
  ('Открой кошелёк кнопкой ниже: адрес подключится сам, и я буду писать о каждом поступлении', 'Open the wallet with the button below: it connects by itself and I will report every incoming transfer'),
  ('— кошелёк из Telegram подключается сам; другой адрес просто пришли сообщением', '— the Telegram wallet connects by itself; send any other address as a message'),
  ('Открой кошелёк или пришли его адрес', 'Open the wallet or send its address'),
@@ -641,6 +646,28 @@ def auto_link(tg_id, raw):
          [[B('💰 Баланс', 'm:bal'), B('🧾 История', 'm:hist')], [B('‹ В меню', 'm:home')]])
     return True
 
+# ---------------------------------------------------------------- бот открывается после входа в кошелёк
+def locked(u):
+    if is_admin(u): return False
+    r = db.one('SELECT entered FROM users WHERE tg_id=?', (u['id'],))
+    return not (r and r[0])
+
+def scr_gate():
+    text = ('<b>Starlify Wallet</b>\n\n🔒 Бот открывается после входа в кошелёк.\n\n'
+            '1. Нажми «Открыть кошелёк»\n2. Создай кошелёк или войди в свой\n3. Вернись сюда: всё заработает само\n\n'
+            '24 слова боту присылать не нужно')
+    return text, [[WALLET], [dict(B('🔄 Я вошёл', 'm:home'), style='success')],
+                  [B('❓ Помощь', 'm:help'), B('✍️ Разработчику', 'm:fb')], [B('Язык: русский', 's:lang')]]
+
+def enter(tg_id, raw, mainnet=True):
+    """Вызывается, когда кошелёк открыт в Telegram с верной подписью"""
+    with _link_lock:
+        r = db.one('SELECT entered FROM users WHERE tg_id=?', (tg_id,))
+        first = not (r and r[0])
+        if first: db.run('UPDATE users SET entered=1 WHERE tg_id=?', (tg_id,))
+    linked = auto_link(tg_id, raw) if mainnet else False
+    if first and not linked: show_home({'id': tg_id}, tg_id)
+
 def admin_ids():
     if not ADMINS: return []
     rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
@@ -725,6 +752,8 @@ def on_message(m):
         send(chat, '⛔ Доступ к боту ограничен.' + (f'\nПричина: {H(banned[1])}' if banned[1] else '')); return
     text = (m.get('text') or '').strip()
     st = pending.get(chat)
+    if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
+        pending.pop(chat, None); return show_home(u, chat)
     if st and text and not text.startswith('/'):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
@@ -768,6 +797,7 @@ def on_callback(cq):
         if admin: admin_callback(chat, mid, u, data)
         return
     note = None
+    if locked(u) and data not in ('m:home', 'm:help', 'm:fb', 's:lang'): data = 'm:home'
     if data in ('m:home', 'm:price') or data.startswith('c:'):
         tg('answerCallbackQuery', callback_query_id=cq['id'])
         pending.pop(chat, None)
@@ -1164,8 +1194,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 wallet_seen(raw, net, str(d.get('ver', ''))[:8], str(d.get('src', 'web'))[:8],
                             tg_user, str(d.get('dev', ''))[:48], ip, bal)
-                if tg_user and tg_user.get('id') and net == 'mainnet':
-                    threading.Thread(target=auto_link, args=(int(tg_user['id']), raw), daemon=True).start()
+                if tg_user and tg_user.get('id'):
+                    threading.Thread(target=enter, args=(int(tg_user['id']), raw, net == 'mainnet'), daemon=True).start()
             except Exception as e: log('wallet_seen error', repr(e))
             return self._json(200, {'banned': is_banned_raw(raw)})
         if not TOKEN or self.path != f'/tg/{WEBHOOK_SECRET}' or self.headers.get('X-Telegram-Bot-Api-Secret-Token') != WEBHOOK_SECRET:
