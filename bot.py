@@ -9,9 +9,9 @@
   RENDER_EXTERNAL_URL — подставляет Render; нужен для вебхука Telegram
 Команда админки: /admin
 """
-import base64, hashlib, html, json, os, re, sqlite3, threading, time
+import base64, hashlib, html, io, json, os, re, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 import requests
 
@@ -61,7 +61,7 @@ class DB:
                     device TEXT, ip TEXT, tg_id BIGINT, bal REAL, at BIGINT)""")
         try: self.run('CREATE INDEX IF NOT EXISTS idx_logins_raw ON logins (raw, id)')
         except Exception: pass
-        for col, ddl in (('notify', 'INTEGER DEFAULT 1'), ('scam_alerts', 'INTEGER DEFAULT 0'), ('min_ton', 'REAL DEFAULT 0')):
+        for col, ddl in (('notify', 'INTEGER DEFAULT 1'), ('scam_alerts', 'INTEGER DEFAULT 0'), ('min_ton', 'REAL DEFAULT 0'), ('out_alerts', 'INTEGER DEFAULT 1'), ('lang', 'TEXT')):
             try: self.run(f'ALTER TABLE users ADD COLUMN {col} {ddl}')
             except Exception: pass
         for col, ddl in (('device', 'TEXT'), ('ip', 'TEXT'), ('bal', 'REAL')):
@@ -243,6 +243,7 @@ def tg(method, **params):
     return data
 
 def send(chat, text, kb=None):
+    if lang_of(chat) == 'en': text, kb = en(text), en_kb(kb)
     p = {'chat_id': chat, 'text': text, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
     if kb: p['reply_markup'] = {'inline_keyboard': kb}
     return tg('sendMessage', **p)
@@ -250,10 +251,13 @@ def send(chat, text, kb=None):
 def show(chat, msg_id, text, kb=None):
     """Обновить экран в том же сообщении (если можно), иначе прислать новое"""
     if msg_id:
+        if lang_of(chat) == 'en': ru = (text, kb); text, kb = en(text), en_kb(kb)
+        else: ru = (text, kb)
         p = {'chat_id': chat, 'message_id': msg_id, 'text': text, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
         if kb: p['reply_markup'] = {'inline_keyboard': kb}
         r = tg('editMessageText', **p)
         if r.get('ok') or 'not modified' in str(r.get('description')): return r
+        text, kb = ru
     return send(chat, text, kb)
 
 def B(text, data): return {'text': text, 'callback_data': data}
@@ -268,6 +272,8 @@ def touch_user(u):
     else:
         db.run('INSERT INTO users (tg_id, username, first_name, joined, last_seen, banned, notify, scam_alerts, min_ton) VALUES (?,?,?,?,?,0,1,0,0)',
                (u['id'], u.get('username'), u.get('first_name'), t, t))
+    code = u.get('language_code')
+    if code: db.run('UPDATE users SET lang=? WHERE tg_id=? AND lang IS NULL', ('ru' if code[:2] in ('ru', 'uk', 'be', 'kk') else 'en', u['id']))
     return db.one('SELECT banned, ban_reason FROM users WHERE tg_id=?', (u['id'],))
 
 def settings(tg_id):
@@ -295,7 +301,9 @@ def scr_home(u):
     kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📈 Курс TON', 'm:price')],
           [B('📋 Мои адреса', 'm:addrs'), B('🧾 История', 'm:hist')],
           [B('🎯 Сигнал о цене', 'm:alerts'), B('⚙️ Уведомления', 'm:set')],
+          [B('📤 Получить', 'm:recv'), B('💸 Запросить сумму', 'm:req')],
           [B('📥 Скачать', 'm:dl'), {'text': '🌐 Сайт', 'url': SITE}],
+          [B('Язык: русский', 's:lang')],
           [B('✍️ Разработчику', 'm:fb'), B('❓ Помощь', 'm:help')]]
     if is_admin(u): kb.append([B('🛠 Админка', 'ad:home')])
     return text, kb
@@ -399,6 +407,130 @@ def check_alerts():
         send(tg_id, f'🎯 <b>TON дошёл до ${fmt(price, 4)}</b>\nСейчас: ${fmt(cur, 4)}', [[WALLET], [B('🎯 Сигналы', 'm:alerts')]])
     return len(rows)
 
+# ---------------------------------------------------------------- получение: QR и запрос оплаты
+def qr_png(data):
+    import segno
+    buf = io.BytesIO()
+    segno.make(data, error='m').save(buf, kind='png', scale=10, border=3)
+    return buf.getvalue()
+
+def send_photo(chat, png, caption, kb=None):
+    if lang_of(chat) == 'en': caption, kb = en(caption), en_kb(kb)
+    p = {'chat_id': chat, 'caption': caption, 'parse_mode': 'HTML'}
+    if kb: p['reply_markup'] = json.dumps({'inline_keyboard': kb})
+    if DRY_RUN: log('[DRY] sendPhoto', caption[:200]); return {'ok': True}
+    try: return requests.post(f'https://api.telegram.org/bot{TOKEN}/sendPhoto', data=p, files={'photo': ('qr.png', png)}, timeout=30).json()
+    except Exception as e:
+        log('tg error sendPhoto', e); return {'ok': False}
+
+def receive(u, chat, aid=None):
+    a = user_addrs(u['id'])
+    if not a: t, kb = scr_addrs(u); return send(chat, t, kb)
+    cur, raw = next(((i, r) for i, r in a if str(i) == str(aid)), a[0])
+    fa = friendly(raw)
+    kb = [[B(short(friendly(r)), f'a:recv:{i}')] for i, r in a if i != cur]
+    kb.append([B('💸 Запросить сумму', f'a:req:{cur}'), B('‹ В меню', 'm:home')])
+    return send_photo(chat, qr_png(f'ton://transfer/{fa}'), f'📤 <b>Получить TON</b>\n<code>{fa}</code>\n\nНажми на адрес, чтобы скопировать', kb)
+
+def payment_request(u, chat, raw, text):
+    parts = text.split(maxsplit=1)
+    try: amount = float(parts[0].replace(',', '.'))
+    except (ValueError, IndexError): amount = 0
+    if not 0 < amount < 1e9: return send(chat, 'Пришли сумму в TON числом, после неё можно написать комментарий. Пример: 5 за кофе', [[B('‹ В меню', 'm:home')]])
+    note = parts[1][:100] if len(parts) > 1 else ''
+    query = f'amount={int(round(amount * 1e9))}' + (f'&text={quote(note)}' if note else '')
+    link = f'https://app.tonkeeper.com/transfer/{friendly(raw)}?{query}'
+    send(chat, f'💸 <b>Запрос {fmt(amount)} TON</b>' + (f'\n«{H(note)}»' if note else '') +
+         f'\n\nПерешли это сообщение тому, кто платит.\n\nАдрес: <code>{friendly(raw)}</code>\nСсылка для кошелька: <code>ton://transfer/{friendly(raw)}?{query}</code>',
+         [[{'text': '💳 Оплатить (Tonkeeper)', 'url': link}]])
+
+def outgoing_from_event(ev, raw):
+    out = []
+    for a in ev.get('actions', []):
+        if a.get('status') != 'ok': continue
+        t = a.get('TonTransfer') or a.get('JettonTransfer')
+        if not t or (t.get('sender') or {}).get('address', '').lower() != raw: continue
+        ton = bool(a.get('TonTransfer'))
+        j = t.get('jetton') or {}
+        amount = int(t['amount']) / 10 ** (9 if ton else int(j.get('decimals', 9)))
+        to = t.get('recipient') or {}
+        out.append({'amount': amount, 'sym': 'TON' if ton else j.get('symbol') or 'токенов', 'ton': ton,
+                    'to': to.get('name') or (friendly(to['address']) if to.get('address') else '—')})
+    return out
+
+# ---------------------------------------------------------------- английский язык
+EN = [
+ ('TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.', 'A TON wallet right in Telegram: TON, USDT, NFT, swaps and site connections.'),
+ ('Привяжи адрес кошелька, и я буду писать о каждом поступлении', 'Link a wallet address and I will notify you about every incoming transfer'),
+ ('и пишу о каждом поступлении', 'and report every incoming transfer'), ('Слежу за', 'Watching'), ('адресами', 'addresses'), ('адресом', 'address'),
+ ('Открыть кошелёк', 'Open wallet'), ('Курс TON', 'TON price'), ('Баланс', 'Balance'), ('Мои адреса', 'My addresses'), ('История', 'History'),
+ ('Сигнал о цене', 'Price alert'), ('Уведомления', 'Notifications'), ('Скачать Starlify Wallet', 'Download Starlify Wallet'), ('Скачать', 'Download'), ('Сайт', 'Website'),
+ ('Разработчику', 'Developer'), ('Помощь', 'Help'), ('Админка', 'Admin'), ('Получить TON', 'Receive TON'), ('Получить', 'Receive'), ('Язык: русский', 'Language: English'),
+ ('Android и Windows ставятся из файла, расширение — для Chrome и Edge.', 'Android and Windows are installed from a file, the extension is for Chrome and Edge.'),
+ ('открой starlify.xyz в Safari → «Поделиться» → «На экран „Домой“».', 'open starlify.xyz in Safari → Share → Add to Home Screen.'),
+ ('24 слова вводи только в самом кошельке и никому не отправляй.', 'Enter your 24 words only inside the wallet and never send them to anyone.'),
+ ('Расширение', 'Extension'), ('Веб-версия', 'Web version'),
+ ('Не удалось получить курс, попробуй через минуту.', 'Could not get the price, try again in a minute.'),
+ ('Пересчёт: напиши «10 ton», «50 usd» или «100 грн».', 'Converter: type “10 ton”, “50 usd” or “100 uah”.'), ('за 24ч', '24h'),
+ ('Последние операции', 'Recent activity'), ('Время по UTC', 'Time is UTC'), ('Переводов пока нет', 'No transfers yet'),
+ ('Не удалось загрузить историю, попробуй через минуту', 'Could not load history, try again in a minute'), ('\n     от ', '\n     from '), ('\n     кому ', '\n     to '),
+ ('Сигналы о цене TON', 'TON price alerts'), ('Сейчас:', 'Now:'), ('Напишу один раз, когда цена дойдёт до твоей отметки.', 'I will message you once when the price reaches your mark.'),
+ ('Сигналов пока нет.', 'No alerts yet.'), ('Новый сигнал', 'New alert'), ('Сигналы', 'Alerts'), ('выше', 'above'), ('ниже', 'below'), ('TON дошёл до', 'TON reached'),
+ ('Пришли цену TON в долларах, например 2.5', 'Send a TON price in dollars, for example 2.5'), ('Пришли цену в долларах числом, например 2.5', 'Send the price in dollars as a number, for example 2.5'),
+ ('Сигнал удалён', 'Alert removed'),
+ ('Нажми на адрес, чтобы скопировать', 'Tap the address to copy'), ('Запросить сумму', 'Request amount'),
+ ('Пришли сумму в TON числом, после неё можно написать комментарий. Пример: 5 за кофе', 'Send the amount in TON, optionally followed by a comment. Example: 5 coffee'),
+ ('Перешли это сообщение тому, кто платит.', 'Forward this message to the payer.'), ('Ссылка для кошелька:', 'Wallet link:'), ('Адрес:', 'Address:'),
+ ('Оплатить', 'Pay'), ('Запрос', 'Request'),
+ ('Отправлено разработчику ✅ Ответ придёт сюда же.', 'Sent to the developer ✅ The reply will arrive here.'),
+ ('Разработчик пока недоступен, попробуй позже.', 'The developer is unavailable, try later.'),
+ ('Напиши сообщение — оно уйдёт разработчику (вопрос, идея или проблема).', 'Write a message to the developer (question, idea or problem).'),
+ ('Адресов пока нет.', 'No addresses yet.'), ('Нажми «Привязать адрес» или просто пришли адрес кошелька сообщением.', 'Tap “Link address” or just send a wallet address.'),
+ ('Сначала привяжи адрес кошелька', 'Link a wallet address first'), ('Привязать адрес', 'Link address'), ('Привязать ещё', 'Link another'),
+ ('Не удалось получить баланс, попробуй через минуту', 'Could not get the balance, try again in a minute'), ('Итого:', 'Total:'),
+ ('Загружаю баланс…', 'Loading balance…'), ('Загружаю историю…', 'Loading history…'), ('Адрес удалён', 'Address removed'),
+ ('Пришли адрес TON-кошелька одним сообщением', 'Send a TON wallet address in one message'),
+ ('Этот адрес уже привязан', 'This address is already linked'), ('Адрес привязан', 'Address linked'),
+ ('Напишу, как только на него придут TON или токены', 'I will notify you when TON or tokens arrive'),
+ ('Можно привязать до', 'You can link up to'), ('Удали лишний в «Мои адреса»', 'Remove one in “My addresses”'), ('Можно до', 'Up to'), ('сигналов', 'alerts'),
+ ('Это не адрес TON. Он начинается с UQ или EQ и состоит из 48 символов', 'This is not a TON address. It starts with UQ or EQ and has 48 characters'),
+ ('Не понял 🙂 Пришли адрес, сумму («10 ton») или выбери действие:', 'I did not get that 🙂 Send an address, an amount (“10 ton”) or choose:'),
+ ('Поступления:', 'Incoming:'), ('Исходящие:', 'Outgoing:'), ('включены', 'on'), ('выключены', 'off'), ('Мелкие суммы TON:', 'Small TON amounts:'),
+ ('Скам-переводы:', 'Scam transfers:'), ('показывать с пометкой', 'show with a mark'), ('не присылать', 'do not send'),
+ ('Выключить', 'Turn off'), ('Включить', 'Turn on'), ('Порог:', 'Threshold:'), ('Скам: показывать', 'Scam: show'), ('Скам: скрывать', 'Scam: hide'),
+ ('от 0,01 TON', 'from 0.01 TON'), ('от 0,1 TON', 'from 0.1 TON'), ('от 1 TON', 'from 1 TON'),
+ ('— Starlify Wallet прямо в Telegram (кнопка «Кошелёк» внизу тоже его открывает)', '— Starlify Wallet inside Telegram (the menu button opens it too)'),
+ ('— пришли адрес TON-кошелька, и я буду писать о каждом поступлении', '— send a TON address and I will report incoming transfers'),
+ ('— TON и токены на привязанных адресах', '— TON and tokens on linked addresses'),
+ ('— цена в $ и ₴; напиши «10 ton» или «50 usd» для пересчёта', '— price in $ and ₴; type “10 ton” or “50 usd” to convert'),
+ ('— включить, выключить, порог мелких сумм, скам', '— on, off, threshold, scam, outgoing'),
+ ('— приложения для Android и Windows, расширение, инструкция для iPhone', '— apps for Android and Windows, extension, iPhone guide'),
+ ('— последние переводы по привязанным адресам', '— recent transfers on linked addresses'),
+ ('— напишу, когда TON дойдёт до твоей отметки', '— a message when TON reaches your mark'),
+ ('— QR-код адреса и запрос оплаты', '— address QR code and payment request'),
+ ('— отправить вопрос или идею, ответ придёт сюда', '— send a question or idea, the reply arrives here'),
+ ('Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю', 'I only see your public address and never ask for secret words or PIN codes'),
+ ('Похоже на скам', 'Looks like a scam'), ('не переходи по ссылкам из комментария', 'do not open links from the comment'),
+ ('Отправлено с твоего кошелька', 'Sent from your wallet'), ('Если это не ты, срочно переведи деньги на новый кошелёк', 'If it was not you, move your funds to a new wallet now'),
+ ('Кошелёк:', 'Wallet:'), ('Транзакция', 'Transaction'), ('кому ', 'to '), ('\nот ', '\nfrom '),
+ ('Доступ к боту ограничен.', 'Access to the bot is restricted.'), ('Доступ ограничен', 'Access restricted'), ('Причина:', 'Reason:'),
+ ('Исходящие: выключить', 'Outgoing: turn off'), ('Исходящие: включить', 'Outgoing: turn on'), ('Обновить', 'Refresh'), ('Отмена', 'Cancel'), ('В меню', 'Menu'), ('Назад', 'Back'), ('все', 'all'),
+]
+EN.sort(key=lambda p: -len(p[0]))
+
+def en(text):
+    for a, b in EN:
+        if a == 'все': text = re.sub(r'\bвсе\b', b, text)
+        else: text = text.replace(a, b)
+    return text
+
+def en_kb(kb):
+    return [[dict(b, text=en(b['text'])) for b in row] for row in kb] if kb else kb
+
+def lang_of(tg_id):
+    r = db.one('SELECT lang FROM users WHERE tg_id=?', (tg_id,))
+    return (r[0] if r else None) or 'ru'
+
 def admin_ids():
     if not ADMINS: return []
     rows = db.run('SELECT tg_id FROM users WHERE ' + ' OR '.join(['lower(username)=?'] * len(ADMINS)), tuple(ADMINS), fetch=True)
@@ -437,12 +569,15 @@ def scr_balance(u, aid=None):
 
 def scr_settings(u):
     s = settings(u['id'])
+    out = (db.one('SELECT out_alerts FROM users WHERE tg_id=?', (u['id'],))[0]) != 0
     mins = {0: 'все', 0.01: 'от 0,01 TON', 0.1: 'от 0,1 TON', 1: 'от 1 TON'}
     text = ('<b>Уведомления</b>\n\n'
             f'Поступления: {"включены ✅" if s["notify"] else "выключены 🔕"}\n'
+            f'Исходящие: {"включены ✅" if out else "выключены 🔕"}\n'
             f'Мелкие суммы TON: {mins.get(s["min_ton"], "все")}\n'
             f'Скам-переводы: {"показывать с пометкой ⚠️" if s["scam"] else "не присылать"}')
     kb = [[B('🔕 Выключить' if s['notify'] else '🔔 Включить', 's:notify')],
+          [B('Исходящие: выключить' if out else 'Исходящие: включить', 's:out')],
           [B('Порог: ' + mins.get(s['min_ton'], 'все'), 's:min')],
           [B('Скам: ' + ('показывать' if s['scam'] else 'скрывать'), 's:scam')], [B('‹ Назад', 'm:home')]]
     return text, kb
@@ -456,6 +591,7 @@ HELP = ('<b>Помощь</b>\n\n'
         '📥 <b>Скачать</b> — приложения для Android и Windows, расширение, инструкция для iPhone (/download)\n'
         '🧾 <b>История</b> — последние переводы по привязанным адресам (/history)\n'
         '🎯 <b>Сигнал о цене</b> — напишу, когда TON дойдёт до твоей отметки (/alert)\n'
+        '📤 <b>Получить</b> — QR-код адреса и запрос оплаты (/receive)\n'
         '✍️ <b>Разработчику</b> — отправить вопрос или идею, ответ придёт сюда\n\n'
         'Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю')
 
@@ -481,6 +617,8 @@ def on_message(m):
     if st and text and not text.startswith('/'):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
+        if st['t'] == 'req':
+            pending.pop(chat, None); return payment_request(u, chat, st['raw'], text)
         if st['t'] == 'alert':
             pending.pop(chat, None); return add_alert(u, chat, text)
         if st['t'] == 'add':
@@ -495,6 +633,7 @@ def on_message(m):
     if cmd == '/price': t, kb = scr_price(); return send(chat, t, kb)
     if cmd == '/history': t, kb = scr_history(u); return send(chat, t, kb)
     if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
+    if cmd == '/receive': return receive(u, chat)
     if cmd == '/download': t, kb = scr_download(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
     if cmd == '/list': t, kb = scr_addrs(u); return send(chat, t, kb)
@@ -525,6 +664,22 @@ def on_callback(cq):
     elif data == 'm:set': t, kb = scr_settings(u)
     elif data == 'm:price': t, kb = scr_price()
     elif data == 'm:dl': t, kb = scr_download()
+    elif data == 'm:recv' or data.startswith('a:recv:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'])
+        return receive(u, chat, data.split(':')[2] if data.startswith('a:') else None)
+    elif data == 'm:req' or data.startswith('a:req:'):
+        a = user_addrs(u['id'])
+        if not a: t, kb = scr_addrs(u)
+        else:
+            aid = data.split(':')[2] if data.startswith('a:') else ''
+            pending[chat] = {'t': 'req', 'raw': next((r for i, r in a if str(i) == aid), a[0][1])}
+            t, kb = 'Пришли сумму в TON числом, после неё можно написать комментарий. Пример: 5 за кофе', [[B('Отмена', 'm:home')]]
+            tg('answerCallbackQuery', callback_query_id=cq['id'])
+            return send(chat, t, kb)
+    elif data == 's:out':
+        db.run('UPDATE users SET out_alerts=1-COALESCE(out_alerts,1) WHERE tg_id=?', (u['id'],)); t, kb = scr_settings(u)
+    elif data == 's:lang':
+        db.run('UPDATE users SET lang=? WHERE tg_id=?', ('ru' if lang_of(u['id']) == 'en' else 'en', u['id'])); t, kb = scr_home(u)
     elif data == 'm:alerts': pending.pop(chat, None); t, kb = scr_alerts(u)
     elif data == 'al:add':
         pending[chat] = {'t': 'alert'}
@@ -532,7 +687,7 @@ def on_callback(cq):
     elif data.startswith('al:del:'):
         db.run('DELETE FROM alerts WHERE id=? AND tg_id=?', (int(data.split(':')[2]), u['id'])); t, kb = scr_alerts(u); note = 'Сигнал удалён'
     elif data == 'm:hist' or data.startswith('a:hist:'):
-        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Загружаю историю…'); note = 'answered'
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text=en('Загружаю историю…') if lang_of(u['id']) == 'en' else 'Загружаю историю…'); note = 'answered'
         t, kb = scr_history(u, data.split(':')[2] if data.startswith('a:hist:') else None)
     elif data == 'm:fb':
         pending[chat] = {'t': 'fb'}
@@ -541,7 +696,7 @@ def on_callback(cq):
         pending[chat] = {'t': 'add'}
         t, kb = 'Пришли адрес TON-кошелька одним сообщением (UQ… или EQ…)', [[B('Отмена', 'm:home')]]
     elif data == 'm:bal' or data.startswith('a:bal:'):
-        tg('answerCallbackQuery', callback_query_id=cq['id'], text='Загружаю баланс…'); note = 'answered'
+        tg('answerCallbackQuery', callback_query_id=cq['id'], text=en('Загружаю баланс…') if lang_of(u['id']) == 'en' else 'Загружаю баланс…'); note = 'answered'
         aid = data.split(':')[2] if data.startswith('a:bal:') and data.split(':')[2] not in ('', 'None') else None
         t, kb = scr_balance(u, aid)
     elif data.startswith('a:del:'):
@@ -555,7 +710,7 @@ def on_callback(cq):
         nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 0
         db.run('UPDATE users SET min_ton=? WHERE tg_id=?', (nxt, u['id'])); t, kb = scr_settings(u)
     else: t, kb = scr_home(u)
-    if note != 'answered': tg('answerCallbackQuery', callback_query_id=cq['id'], **({'text': note} if note else {}))
+    if note != 'answered': tg('answerCallbackQuery', callback_query_id=cq['id'], **({'text': en(note) if lang_of(u['id']) == 'en' else note} if note else {}))
     show(chat, mid, t, kb)
 
 # ================================================================ админка
@@ -819,6 +974,14 @@ def check_address(raw):
     new = sorted([e for e in evs if int(e['lt']) > since and not e.get('in_progress')], key=lambda e: int(e['lt']))
     sent = 0
     for e in new:
+        for item in outgoing_from_event(e, raw):
+            text = (f'🔺 <b>−{fmt(item["amount"])} {H(item["sym"])}</b>\nОтправлено с твоего кошелька\nкому {H(short(item["to"]))}\n'
+                    f'\nКошелёк: <code>{short(friendly(raw))}</code>\nЕсли это не ты, срочно переведи деньги на новый кошелёк')
+            for row in rows:
+                tg_id, last, notify = row[:3]
+                on = db.one('SELECT out_alerts FROM users WHERE tg_id=?', (tg_id,))[0] != 0
+                if int(e['lt']) <= last or not notify or not on or e.get('is_scam'): continue
+                if send(tg_id, text, [[{'text': '🔍 Транзакция', 'url': f'https://tonviewer.com/transaction/{e["event_id"]}'}]]).get('ok'): sent += 1
         for item in incoming_from_event(e, raw):
             kb = [[WALLET], [{'text': '🔍 Транзакция', 'url': f'https://tonviewer.com/transaction/{e["event_id"]}'}]]
             for tg_id, last, notify, scam_ok, min_ton in rows:
@@ -900,6 +1063,7 @@ def setup_telegram():
                                   {'command': 'price', 'description': 'Курс TON'}, {'command': 'list', 'description': 'Мои адреса'},
                                   {'command': 'download', 'description': 'Скачать кошелёк'},
                                   {'command': 'history', 'description': 'История операций'},
+                                  {'command': 'receive', 'description': 'QR-код и адрес'},
                                   {'command': 'alert', 'description': 'Сигнал о цене TON'},
                                   {'command': 'help', 'description': 'Помощь'}])
     tg('setMyDescription', description='Официальный бот Starlify Wallet: TON-кошелёк в Telegram, уведомления о поступлениях, курс TON и ссылки на приложения.\n\nСайт: starlify.xyz')
