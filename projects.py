@@ -15,6 +15,8 @@ def init():
                  key_hash TEXT, test_hash TEXT, webhook TEXT, secret TEXT, created BIGINT)""")
     pay.D.run('CREATE TABLE IF NOT EXISTS members (project TEXT, tg_id BIGINT, role TEXT, UNIQUE (project, tg_id))')
     balance.init()
+    import checks
+    checks.init()
 
 # ---------------------------------------------------------------- данные
 def get(pid):

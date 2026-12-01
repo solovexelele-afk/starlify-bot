@@ -334,6 +334,7 @@ def find_user(token):
     return db.one('SELECT tg_id, username, first_name, banned, ban_reason, joined, last_seen FROM users WHERE lower(username)=?', (token.lower(),))
 
 import pay
+import checks
 
 pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 
@@ -793,6 +794,7 @@ HELP = ('<b>Помощь</b>\n\n'
         '🎯 <b>Сигнал о цене</b> — напишу, когда TON дойдёт до твоей отметки (/alert)\n'
         '📤 <b>Получить</b> — QR-код адреса и запрос оплаты (/receive)\n'
         '🧾 <b>Starlify Pay</b> — счета и API для приёма платежей (/pay)\n'
+        '🎁 <b>Чеки</b> — отправь GRAM ссылкой: <code>/check 1.5</code>\n'
         '✍️ <b>Разработчику</b> — отправить вопрос или идею, ответ придёт сюда\n\n'
         'Я вижу только публичный адрес. Секретные фразы и ПИН-коды никогда не спрашиваю')
 
@@ -821,6 +823,8 @@ def on_message(m):
     if inv: pending.pop(chat, None); return pay.show_invoice(chat, inv.group(1))   # платить можно и без привязки кошелька
     if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
         pending.pop(chat, None); return show_home(u, chat)
+    chk = re.fullmatch(r'/start chk_([0-9a-f]{16})', text)
+    if chk: pending.pop(chat, None); return checks.show(chat, u['id'], chk.group(1))
     if st and text and not text.startswith('/'):
         if admin and st['t'] in ('bc', 'msg', 'find', 'reason', 'wreason', 'adreply'): return admin_input(chat, u, st, text)
         if st['t'] == 'fb': pending.pop(chat, None); return feedback_send(u, chat, text)
@@ -843,6 +847,7 @@ def on_message(m):
     if cmd == '/alert': t, kb = scr_alerts(u); return send(chat, t, kb)
     if cmd == '/receive': return receive(u, chat)
     if cmd == '/pay': return send(chat, *pay.scr_pay(u))
+    if cmd == '/check': return checks.command(u, chat, text.split()[1:])
     if cmd == '/spcredit' and is_admin(u): return pay.balance_credit(chat, text.split()[1:])
     if cmd == '/download': t, kb = scr_download(); return send(chat, t, kb)
     if cmd == '/balance': t, kb = scr_balance(u); return send(chat, t, kb)
@@ -870,6 +875,9 @@ def on_callback(cq):
     note = None
     if locked(u) and data not in ('m:home', 'm:help', 'm:fb', 's:lang'): data = 'm:home'
     if data.startswith('p:'): return pay.callback(cq, u, chat, mid, data)
+    if data.startswith('k:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id']); pending.pop(chat, None)
+        return checks.callback(u, chat, mid, data)
     if data in ('m:home', 'm:price') or data.startswith('c:'):
         tg('answerCallbackQuery', callback_query_id=cq['id'])
         pending.pop(chat, None)
@@ -1294,6 +1302,7 @@ def setup_telegram():
                                   {'command': 'receive', 'description': 'QR-код и адрес'},
                                   {'command': 'alert', 'description': 'Сигнал о цене GRAM'},
                                   {'command': 'pay', 'description': 'Приём платежей и API'},
+                                  {'command': 'check', 'description': 'Чеки: отправить GRAM ссылкой'},
                                   {'command': 'help', 'description': 'Помощь'}])
     tg('setMyDescription', description='Официальный бот Starlify Wallet: TON-кошелёк в Telegram, уведомления о поступлениях, курс TON и ссылки на приложения.\n\nСайт: starlify.xyz')
     tg('setMyShortDescription', short_description='TON-кошелёк и уведомления о поступлениях')

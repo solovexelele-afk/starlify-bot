@@ -184,6 +184,8 @@ def scan():
     unfinished = [int(e.get('lt') or 0) for e in events if e.get('in_progress')]
     for event in reversed(events):
         if event.get('in_progress'): continue
+        import checks
+        checks.deposit(event)
         for p, amount in credit_deposit(event):
             pay.C.send(p['owner'], f'💰 Пополнение «{pay.H(p["name"])}»: {fmt(amount)} GRAM' + (' (тест)' if TEST else ''))
         for i, amount, comment, _ in incoming(event):      # деньги, которые никому не зачислились, не должны теряться молча
@@ -225,6 +227,41 @@ def _cancel(wid, pid, amount):
 def _alert_admins(text):
     for tg_id in pay.C.admin_ids(): pay.C.send(tg_id, text)
 
+BUSY = 'Сейчас обрабатывается другой вывод, попробуй через пару минут'
+
+def ensure_free():
+    if pay.D.one('SELECT 1 FROM withdrawals WHERE active=?', (f'pool:{NET}',)): raise pay.PayError(BUSY)
+
+def prepare(pid, by_id, dest, amount, net_amount, fee):
+    """Списывает деньги и подписывает перевод. Вызывать только под _lock. Возвращает (номер, сообщение)."""
+    wid = secrets.token_hex(8); until = pay.C.now() + TTL
+    try:      # уникальное поле active: кошелёк один, поэтому и вывод в каждый момент один
+        pay.D.run('INSERT INTO withdrawals (id, project, net, by_id, dest, amount, fee, seqno, status, created, valid_until, active) '
+                  "VALUES (?,?,?,?,?,?,?,?,'sent',?,?,?)", (wid, pid, NET, by_id, dest, amount, fee, -1, pay.C.now(), until, f'pool:{NET}'))
+    except Exception:
+        raise pay.PayError(BUSY)
+    try:
+        credit(f'wd:{wid}', pid, -(amount + GAS))          # сначала списываем, потом отправляем
+        # у чеков нет проекта, а значит и копилки
+        if (total(pid) if pid.startswith('chk:') else available(pid)) < 0: raise pay.PayError('Недостаточно денег на балансе')
+        chain, seqno = account(pool_address())
+        if chain < owed() + amount + GAS:                  # на кошельке меньше, чем должны всем
+            _alert_admins(f'🚨 Starlify Pay: на общем кошельке {fmt(chain)} GRAM, а должны {fmt(owed() + amount + GAS)}. Вывод остановлен.')
+            raise pay.PayError('Вывод временно недоступен, администратор уже уведомлён')
+        parts = [(dest, net_amount, f'SPW-{wid}')]
+        fee_raw = pay.C.parse_address(pay.FEE_WALLET)
+        if fee and fee_raw: parts.append((fee_raw, fee, f'SPF-{wid}'))
+        cell = build(seqno, until, parts)[0]
+        pay.D.run('UPDATE withdrawals SET seqno=? WHERE id=?', (seqno, wid))
+    except Exception:
+        _cancel(wid, pid, amount); raise
+    return wid, cell
+
+def send_signed(wid, cell):
+    try: broadcast(cell)
+    # неизвестно, дошло ли сообщение: оставляем вывод ожидающим, check() разберётся по сети
+    except Exception as e: pay.C.log('withdraw broadcast', wid, repr(e))
+
 def withdraw(pid, by_id, dest, amount):
     with _lock:
         p = projects.get(pid)
@@ -232,32 +269,10 @@ def withdraw(pid, by_id, dest, amount):
         owner = pay.C.db.one('SELECT banned FROM users WHERE tg_id=?', (p['owner'],))
         if (owner and owner[0]) or pay.C.is_banned_raw(dest): raise pay.PayError('Вывод заблокирован')
         if dest == pool_address(): raise pay.PayError('Это адрес самого сервиса')
-        busy = 'Сейчас обрабатывается другой вывод, попробуй через пару минут'
-        if pay.D.one('SELECT 1 FROM withdrawals WHERE active=?', (f'pool:{NET}',)): raise pay.PayError(busy)
+        ensure_free()
         amount, net_amount, fee = quote(pid, amount)
-        wid = secrets.token_hex(8); until = pay.C.now() + TTL
-        try:      # уникальное поле active: кошелёк один, поэтому и вывод в каждый момент один
-            pay.D.run('INSERT INTO withdrawals (id, project, net, by_id, dest, amount, fee, seqno, status, created, valid_until, active) '
-                      "VALUES (?,?,?,?,?,?,?,?,'sent',?,?,?)", (wid, pid, NET, by_id, dest, amount, fee, -1, pay.C.now(), until, f'pool:{NET}'))
-        except Exception:
-            raise pay.PayError(busy)
-        try:
-            credit(f'wd:{wid}', pid, -(amount + GAS))          # сначала списываем, потом отправляем
-            if available(pid) < 0: raise pay.PayError('Недостаточно денег на балансе')
-            chain, seqno = account(pool_address())
-            if chain < owed() + amount + GAS:                  # на кошельке меньше, чем должны всем
-                _alert_admins(f'🚨 Starlify Pay: на общем кошельке {fmt(chain)} GRAM, а должны {fmt(owed() + amount + GAS)}. Вывод остановлен.')
-                raise pay.PayError('Вывод временно недоступен, администратор уже уведомлён')
-            parts = [(dest, net_amount, f'SPW-{wid}')]
-            fee_raw = pay.C.parse_address(pay.FEE_WALLET)
-            if fee and fee_raw: parts.append((fee_raw, fee, f'SPF-{wid}'))
-            cell = build(seqno, until, parts)[0]
-            pay.D.run('UPDATE withdrawals SET seqno=? WHERE id=?', (seqno, wid))
-        except Exception:
-            _cancel(wid, pid, amount); raise
-    try: broadcast(cell)
-    # неизвестно, дошло ли сообщение: оставляем вывод ожидающим, check() разберётся по сети
-    except Exception as e: pay.C.log('withdraw broadcast', wid, repr(e))
+        wid, cell = prepare(pid, by_id, dest, amount, net_amount, fee)
+    send_signed(wid, cell)
     # владелец и админы сервиса узнают о выводе сразу, а не после подтверждения сети
     note = (f'🔔 Запрошен вывод{" (тест)" if TEST else ""}\n«{pay.H(p["name"])}»: {fmt(amount)} GRAM\nНа адрес <code>{show_address(dest)}</code>\n'
             f'Запросил: {pay.H(pay.seller_name(by_id) or str(by_id))}\nЕсли это не ты, сразу заверши чужие сеансы Telegram.')
@@ -282,15 +297,19 @@ def check():
         sent = any(a.get('status') == 'ok' and (t := a.get('TonTransfer')) and str(t.get('comment') or '') == f'SPW-{wid}'
                    and str((t.get('recipient') or {}).get('address', '')).lower() == dest
                    for ev in events if not ev.get('in_progress') for a in ev.get('actions', []))
+        status = 'done'
         if sent:
             pay.D.run("UPDATE withdrawals SET status='done', active=NULL WHERE id=?", (wid,)); note = '✅ Вывод выполнен'
         elif current <= seqno and pay.C.now() > until + 180:
-            _cancel(wid, pid, amount); note = '✖️ Сеть не приняла вывод, деньги вернулись на баланс. Попробуй ещё раз'
+            _cancel(wid, pid, amount); status = 'failed'; note = '✖️ Сеть не приняла вывод, деньги вернулись на баланс. Попробуй ещё раз'
         elif current > seqno and pay.C.now() > until + 600:
-            pay.D.run("UPDATE withdrawals SET status='check', active=NULL WHERE id=?", (wid,))
+            pay.D.run("UPDATE withdrawals SET status='check', active=NULL WHERE id=?", (wid,)); status = 'check'
             note = '⚠️ Не вижу перевод. Деньги пока списаны, администратор проверит вручную'
             _alert_admins(f'🚨 Starlify Pay: проверь вывод {wid}, проект {pid}, {fmt(amount)} GRAM на {show_address(dest)}')
         else: continue
+        if pid.startswith('chk:'):
+            import checks
+            checks.finished(pid[4:], by_id, amount, status); continue
         p = projects.get(pid)
         for who in {by_id, p['owner']}:     # владелец узнаёт о каждом выводе
             pay.C.send(who, f'{note}\n«{pay.H(p["name"])}»: {fmt(amount)} GRAM' + (' (тест)' if TEST else '')
