@@ -101,13 +101,23 @@ def _card(c, tg_id):
         url = f'https://app.tonkeeper.com/transfer/{address}?amount={total}&text={comment}'
         return (title + f'\n\nОтправь <b>{balance.fmt(total)} GRAM</b> (с комиссией сети) на адрес:\n<code>{address}</code>\n'
                 f'с комментарием (обязательно):\n<code>{comment}</code>\n\nПосле оплаты пришлю ссылку для получателя.',
-                [[{'text': 'Оплатить в Tonkeeper', 'url': url}], [_b('🔄 Проверить', f'k:o:{cid}')], menu])
+                [[{'text': '💼 Оплатить через Starlify', 'web_app': {'url': pay.wallet_link(cid)}, 'style': 'success'}],
+                 [{'text': 'Оплатить в Tonkeeper', 'url': url}], [_b('🔄 Проверить', f'k:o:{cid}')], menu])
     if st == 'active':
         if mine:
             return (title + f'\n\n✅ Оплачен. Отправь ссылку получателю, забрать может любой, у кого она есть:\n<code>{link(cid)}</code>',
                     [[_b('↩️ Вернуть себе', f'k:g:{cid}')], menu])
         return title + '\n\nДеньги придут на твой привязанный кошелёк.', [[_b('🎁 Получить', f'k:g:{cid}')], menu]
     return title + '\n\n' + {'paying': '⏳ Отправляется', 'done': '✅ Уже получен'}.get(st, '⚠️ На проверке'), [menu]
+
+def info(cid):
+    """Неоплаченный чек в виде счёта для кошелька (GET /pay/info/<id>)."""
+    c = get(cid) if balance.enabled() else None
+    if not c: return None
+    return {'testnet': balance.TEST, 'status': 'active' if state(cid) == 'new' else 'paid', 'expires': pay.C.now() + 3600,
+            'currency': 'GRAM', 'asset': 'TON', 'decimals': 9, 'main': str(c['amount'] + balance.GAS), 'fee': '0', 'fee_to': '',
+            'to': balance.show_address(balance.pool_address()), 'comment': balance_comment(cid),
+            'description': f'Чек на {balance.fmt(c["amount"])} GRAM (с комиссией сети)', 'seller': ''}
 
 def balance_comment(cid): return f'SPC-{cid}'
 

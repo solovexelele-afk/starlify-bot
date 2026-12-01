@@ -313,6 +313,10 @@ def handle(h, post):
         _json(h, 200, {'url': PAY_URL, 'name': 'Starlify Pay', 'iconUrl': 'https://starlify.xyz/icon-192.png'}); return True
     if parts == ['docs']: _out(h, 200, docs_page().encode(), 'text/html; charset=utf-8'); return True
     inv = get_invoice(parts[1]) if len(parts) == 2 else None
+    if not inv and len(parts) == 2 and parts[0] in ('info', 'status'):
+        import checks
+        c = checks.info(parts[1])
+        if c: _json(h, 200, c if parts[0] == 'info' else {'status': c['status']}); return True
     if inv and parts[0] == 'i': _out(h, 200, invoice_page(inv).encode(), 'text/html; charset=utf-8')
     elif inv and parts[0] == 'info': _json(h, 200, info(inv))
     elif inv and parts[0] == 'status': _json(h, 200, {'status': inv['status']})

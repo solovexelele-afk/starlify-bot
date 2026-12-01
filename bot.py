@@ -335,6 +335,7 @@ def find_user(token):
 
 import pay
 import checks
+import receipts
 
 pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 
@@ -504,6 +505,7 @@ def outgoing_from_event(ev, raw):
         amount = int(t['amount']) / 10 ** (9 if ton else int(j.get('decimals', 9)))
         to = t.get('recipient') or {}
         out.append({'amount': amount, 'sym': 'TON' if ton else j.get('symbol') or 'токенов', 'ton': ton,
+                    'comment': str(t.get('comment') or ''), 'to_raw': str(to.get('address') or '').lower(),
                     'to': to.get('name') or (friendly(to['address']) if to.get('address') else '—')})
     return out
 
@@ -1195,6 +1197,20 @@ def notification_text(item, raw):
             f'от {H(short(item["from"]))}\n' + (f'💬 «{H(item["comment"][:200])}»\n' if item['comment'] else '') +
             f'\nКошелёк: <code>{short(friendly(raw))}</code>')
 
+def send_receipt(tg_id, text, kb, item, raw, event):
+    """Исходящий перевод с квитанцией. Комиссия сервиса и любые сбои — обычным сообщением."""
+    try:
+        if item['to_raw'] != parse_address(pay.FEE_WALLET):
+            png = receipts.png(f'{fmt(item["amount"])} {gram(item["sym"])}',
+                               [('Отправитель', friendly(raw)), ('Получатель', friendly(item['to_raw']) if item['to_raw'] else item['to']),
+                                ('Комментарий', item['comment'][:200]), ('Транзакция', event['event_id'])],
+                               int(event.get('timestamp') or now()))
+            if png:
+                r = send_photo(tg_id, png, text, kb)
+                if r.get('ok'): return r
+    except Exception as e: log('receipt error', repr(e))
+    return send(tg_id, text, kb)
+
 def check_address(raw):
     rows = db.run('SELECT a.tg_id, a.last_lt, u.notify, u.scam_alerts, u.min_ton FROM addrs a JOIN users u ON u.tg_id=a.tg_id '
                   'WHERE a.raw=? AND u.banned=0', (raw,), fetch=True)
@@ -1211,7 +1227,8 @@ def check_address(raw):
                 tg_id, last, notify = row[:3]
                 on = db.one('SELECT out_alerts FROM users WHERE tg_id=?', (tg_id,))[0] != 0
                 if int(e['lt']) <= last or not notify or not on or e.get('is_scam'): continue
-                if send(tg_id, text, [[{'text': '🔍 Транзакция', 'url': f'https://tonviewer.com/transaction/{e["event_id"]}'}]]).get('ok'): sent += 1
+                kb = [[{'text': '🔍 Транзакция', 'url': f'https://tonviewer.com/transaction/{e["event_id"]}'}]]
+                if send_receipt(tg_id, text, kb, item, raw, e).get('ok'): sent += 1
         for item in incoming_from_event(e, raw):
             kb = [[WALLET], [{'text': '🔍 Транзакция', 'url': f'https://tonviewer.com/transaction/{e["event_id"]}'}]]
             for tg_id, last, notify, scam_ok, min_ton in rows:

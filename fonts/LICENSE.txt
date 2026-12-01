@@ -1,0 +1,2 @@
+DejaVuSans.ttf — шрифт DejaVu 2.37, свободная лицензия (Bitstream Vera / Arev).
+Полный текст: https://dejavu-fonts.github.io/License.html
