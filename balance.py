@@ -382,9 +382,18 @@ def on_input(u, chat, kind, text, p):
     except pay.PayError as e: return send(chat, pay.H(str(e)), _back(pid))
     except Exception as e:
         pay.C.log('balance error', repr(e)); return send(chat, 'Сеть не отвечает, попробуй через минуту.', _back(pid))
+    return send(chat, *_confirm_screen(pid, u['id'], dest, amount, receive, fee))
+
+def request_withdraw(pid, uid, dest, amount):
+    """Из мини-аппа деньги не уходят сразу: подтверждение приходит кнопкой в чат с ботом (второй канал)."""
+    if dest == pool_address(): raise pay.PayError('Это адрес самого сервиса')
+    amount, receive, fee = quote(pid, amount)
+    pay.C.send(uid, *_confirm_screen(pid, uid, dest, amount, receive, fee))
+
+def _confirm_screen(pid, uid, dest, amount, receive, fee):
     for k in [k for k, v in _drafts.items() if v['until'] < pay.C.now()]: _drafts.pop(k, None)
     token = secrets.token_hex(6)
-    _drafts[token] = {'pid': pid, 'by': u['id'], 'dest': dest, 'amount': amount, 'until': pay.C.now() + 600}
-    return send(chat, f'<b>Проверь вывод</b>' + (' (тест)' if TEST else '') + f'\n\nАдрес: <code>{show_address(dest)}</code>\n'
+    _drafts[token] = {'pid': pid, 'by': uid, 'dest': dest, 'amount': amount, 'until': pay.C.now() + 600}
+    return ( f'<b>Проверь вывод</b>' + (' (тест)' if TEST else '') + f'\n\nАдрес: <code>{show_address(dest)}</code>\n'
                 f'Списываю: {fmt(amount)} GRAM\nКомиссия сервиса {FEE_PERCENT}%: {fmt(fee)} GRAM\nПридёт: <b>{fmt(receive)} GRAM</b>\n'
                 f'Комиссия сети {fmt(GAS)} GRAM спишется отдельно.', [[_b('✅ Подтвердить', f'p:j:wdok:{pid}:{token}')]] + _back(pid))

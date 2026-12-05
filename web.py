@@ -115,5 +115,7 @@ def run(u, action, d):
                 return {'amount': balance.fmt(amount), 'receive': balance.fmt(receive), 'fee': balance.fmt(fee),
                         'gas': balance.fmt(balance.GAS), 'dest': balance.show_address(dest)}
             if amount is None: raise pay.PayError('Подтверди сумму заново')
-            balance.withdraw(pid, u['id'], dest, amount)
+            balance.request_withdraw(pid, u['id'], dest, amount)
+            v = _view(u, projects.get(pid)); v['notice'] = 'Подтверди вывод кнопкой в чате с ботом'
+            return v
     return _view(u, projects.get(pid))

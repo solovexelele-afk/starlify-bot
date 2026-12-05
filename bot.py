@@ -336,6 +336,7 @@ def find_user(token):
 import pay
 import checks
 import receipts
+import webpush
 
 pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 
@@ -1248,6 +1249,9 @@ def watcher():
             for (raw,) in db.run('SELECT DISTINCT a.raw FROM addrs a JOIN users u ON u.tg_id=a.tg_id WHERE u.banned=0', fetch=True):
                 try: check_address(raw)
                 except Exception as e: log('watch error', short(raw), e)
+            for raw in webpush.addresses():
+                try: webpush.check(raw)
+                except Exception as e: log('push watch error', short(raw), e)
         except Exception as e: log('watcher loop error', e)
         try: check_alerts()
         except Exception as e: log('alerts error', e)
@@ -1272,6 +1276,7 @@ class Handler(BaseHTTPRequestHandler):
         if pay.handle(self, False): return
         u = urlparse(self.path)
         if u.path == '/health': return self._json(200, {'ok': True, 'token': bool(TOKEN), 'db': 'postgres' if db.pg else 'sqlite'})
+        if u.path == '/api/push/key': return self._json(200, {'key': webpush.PUB if webpush.enabled() else ''})
         if u.path == '/api/check':
             raw = parse_address((parse_qs(u.query).get('a') or [''])[0])
             if not raw: return self._json(400, {'error': 'bad address'})
@@ -1279,6 +1284,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {'error': 'not found'})
     def do_POST(self):
         if pay.handle(self, True): return
+        if self.path in ('/api/push/sub', '/api/push/unsub'):
+            n = min(int(self.headers.get('Content-Length', '0')), 4096)
+            try: d = json.loads(self.rfile.read(n) or b'{}')
+            except Exception: d = {}
+            code, obj = (webpush.subscribe if self.path.endswith('/sub') else webpush.unsubscribe)(d)
+            return self._json(code, obj)
         if self.path == '/api/check':
             # кошелёк отмечается при открытии: {a, net, ver, src, dev, bal, init}; body text/plain, чтобы обойтись без preflight
             n = min(int(self.headers.get('Content-Length', '0')), 8192)
@@ -1328,6 +1339,7 @@ def main():
     global db
     db = DB()
     pay.init(sys.modules[__name__])
+    webpush.setup(db, tonapi, incoming_from_event, fmt, parse_address, log)
     bind_admins()
     log('db:', 'postgres' if db.pg else 'sqlite (временная, задай DATABASE_URL)', '| admins:', ', '.join(ADMINS) or '—')
     if TOKEN and PUBLIC_URL and not DRY_RUN: setup_telegram()
