@@ -48,14 +48,14 @@ def user_of(token):
     if not token: return None
     row = pay.D.one('SELECT tg_id FROM app_sessions WHERE hash=? AND expires>?', (_hash(token), pay.C.now()))
     if not row: return None
-    u = pay.D.one('SELECT first_name, username, banned FROM users WHERE tg_id=?', (row[0],))
+    u = pay.C.db.one('SELECT first_name, username, banned FROM users WHERE tg_id=?', (row[0],))
     if not u or u[2]: return None
     return {'id': row[0], 'first_name': u[0], 'username': u[1]}
 
 def logout(token): pay.D.run('DELETE FROM app_sessions WHERE hash=?', (_hash(token),))
 
 def profile(u):
-    raws = pay.D.run('SELECT raw FROM addrs WHERE tg_id=? ORDER BY id', (u['id'],), fetch=True)
+    raws = pay.C.db.run('SELECT raw FROM addrs WHERE tg_id=? ORDER BY id', (u['id'],), fetch=True)
     return {'name': u.get('first_name') or '', 'username': u.get('username') or '', 'addresses': [r[0] for r in raws]}
 
 # ---------------------------------------------------------------- сторона бота
