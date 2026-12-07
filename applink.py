@@ -27,7 +27,10 @@ def start(ip):
         if len(_pending) >= 500 or sum(v['ip'] == ip for v in _pending.values()) >= 5:
             raise pay.PayError('Слишком много попыток, подожди несколько минут')
         link, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
-        code = f'{secrets.randbelow(10000):04d}'
+        used = {v['code'] for v in _pending.values()}
+        code = None
+        while code is None or code in used:    # 8 цифр и без повторов: опечатка не должна попасть в чужой вход
+            n = f'{secrets.randbelow(10**8):08d}'; code = n[:4] + ' ' + n[4:]
         _pending[link] = {'secret': _hash(secret), 'code': code, 'ip': ip, 'at': pay.C.now(), 'user': None}
     return {'link': link, 'secret': secret, 'code': code}
 
@@ -59,6 +62,23 @@ def profile(u):
     return {'name': u.get('first_name') or '', 'username': u.get('username') or '', 'addresses': [r[0] for r in raws]}
 
 # ---------------------------------------------------------------- сторона бота
+_tries = {}
+
+def by_code(tg_id, chat, text):
+    """Человек прислал код из приложения. False — это не код, бот обрабатывает сообщение дальше."""
+    t = pay.C.now()
+    recent = [x for x in _tries.get(tg_id, []) if t - x < PENDING_TTL]
+    if len(recent) >= 5: return False
+    n = ''.join(c for c in text if c.isdigit())
+    with _lock:
+        _clean()
+        link = next((k for k, v in _pending.items() if v['code'].replace(' ', '') == n and not v['user']), None)
+    if not link:
+        _tries[tg_id] = recent + [t]
+        return False
+    ask(chat, link)
+    return True
+
 def ask(chat, link):
     p = _pending.get(link)
     if not p or pay.C.now() - p['at'] > PENDING_TTL: return pay.C.send(chat, 'Код устарел. Нажми «Подключить» в приложении ещё раз.')

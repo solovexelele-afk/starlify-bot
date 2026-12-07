@@ -827,6 +827,8 @@ def on_message(m):
     if inv: pending.pop(chat, None); return pay.show_invoice(chat, inv.group(1))   # платить можно и без привязки кошелька
     app_link = re.fullmatch(r'/start link_([0-9a-f]{16})', text)
     if app_link: pending.pop(chat, None); return applink.ask(chat, app_link.group(1))
+    if text == '/app': pending.pop(chat, None); return send(chat, '📱 Нажми «Подключить» в приложении Starlify Wallet и пришли сюда код из 8 цифр.')
+    if re.fullmatch(r'\d{4}[ -]?\d{4}', text) and applink.by_code(u['id'], chat, text): pending.pop(chat, None); return
     if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
         pending.pop(chat, None); return show_home(u, chat)
     chk = re.fullmatch(r'/start chk_([0-9a-f]{16})', text)
@@ -1329,7 +1331,7 @@ def setup_telegram():
     r = tg('setWebhook', url=f'{PUBLIC_URL}/tg/{WEBHOOK_SECRET}', secret_token=WEBHOOK_SECRET, allowed_updates=['message', 'callback_query'])
     log('webhook:', r.get('ok'), r.get('description', ''))
     tg('setChatMenuButton', menu_button={'type': 'web_app', 'text': 'Кошелёк', 'web_app': {'url': WALLET_URL}})
-    tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'balance', 'description': 'Баланс'},
+    tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'app', 'description': 'Подключить приложение'}, {'command': 'balance', 'description': 'Баланс'},
                                   {'command': 'price', 'description': 'Курс GRAM'}, {'command': 'list', 'description': 'Мои адреса'},
                                   {'command': 'download', 'description': 'Скачать кошелёк'},
                                   {'command': 'history', 'description': 'История операций'},
