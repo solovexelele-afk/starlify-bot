@@ -1,9 +1,10 @@
-"""Starlify Pay для кошелька Starlify, открытого из Telegram: POST /pay/web/<действие>.
-Кто это, решает только подпись Telegram (initData); права проверяются на каждом действии."""
+"""Starlify Pay для кошелька Starlify: POST /pay/web/<действие>.
+Кто это, решает подпись Telegram (initData) или сессия приложения, подтверждённая в боте (applink);
+права проверяются на каждом действии."""
 import json
 from urllib.parse import parse_qs
 
-import balance, pay, projects
+import applink, balance, pay, projects
 
 MAX_AGE = 86400      # для действий с деньгами вход старше суток не годится
 NEED = {'project': ('owner', 'admin', 'viewer'), 'rename': ('owner',), 'mode': ('owner',), 'jar': ('owner', 'admin'),
@@ -30,11 +31,22 @@ def handle(h, action):
     try:
         n = max(0, min(int(h.headers.get('Content-Length', '0')), 8192))
         d = json.loads(h.rfile.read(n) or b'{}')
-        u = user_of(str(d.get('init', ''))[:4096])
-        if not u: return pay._json(h, 401, {'error': 'Закрой кошелёк и открой заново из бота'})
+        token = str(d.get('session', ''))[:100]
+        if action == 'link_start':
+            ip = (h.headers.get('X-Forwarded-For', '') or h.client_address[0]).split(',')[-1].strip()[:45]
+            return pay._json(h, 200, applink.start(ip))
+        if action == 'link_poll': return pay._json(h, 200, applink.poll(str(d.get('link', ''))[:32], str(d.get('secret', ''))[:100]))
+        if action == 'logout':
+            applink.logout(token); return pay._json(h, 200, {'ok': True})
+        init = str(d.get('init', ''))[:4096]
+        u = user_of(init) if init else applink.user_of(token)
+        if not u: return pay._json(h, 401, {'error': 'Закрой кошелёк и открой заново из бота' if init else 'Подключи приложение к боту заново'})
         if too_often(u['id']): return pay._json(h, 429, {'error': 'Слишком часто, подожди полминуты'})
-        banned = pay.C.touch_user(u)
-        if banned and banned[0]: return pay._json(h, 403, {'error': 'Доступ ограничен'})
+        if init:
+            banned = pay.C.touch_user(u)
+            if banned and banned[0]: return pay._json(h, 403, {'error': 'Доступ ограничен'})
+        elif action in applink.BLOCKED: return pay._json(h, 403, {'error': 'Это действие доступно только в кошельке внутри Telegram'})
+        if action == 'profile': return pay._json(h, 200, applink.profile(u))
         pay._json(h, 200, run(u, action, d))
     except pay.PayError as e: pay._json(h, 400, {'error': str(e)})
     except Exception as e:

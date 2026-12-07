@@ -334,6 +334,7 @@ def find_user(token):
     return db.one('SELECT tg_id, username, first_name, banned, ban_reason, joined, last_seen FROM users WHERE lower(username)=?', (token.lower(),))
 
 import pay
+import applink
 import checks
 import receipts
 import webpush
@@ -824,6 +825,8 @@ def on_message(m):
     if text == '/start pay' and not locked(u): pending.pop(chat, None); return send(chat, *pay.scr_pay(u))   # кнопка с сайта
     inv = re.fullmatch(r'/start inv_([0-9a-f]{16})', text)
     if inv: pending.pop(chat, None); return pay.show_invoice(chat, inv.group(1))   # платить можно и без привязки кошелька
+    app_link = re.fullmatch(r'/start link_([0-9a-f]{16})', text)
+    if app_link: pending.pop(chat, None); return applink.ask(chat, app_link.group(1))
     if locked(u) and not (text.split()[:1] == ['/help'] or (st and st['t'] == 'fb' and not text.startswith('/'))):
         pending.pop(chat, None); return show_home(u, chat)
     chk = re.fullmatch(r'/start chk_([0-9a-f]{16})', text)
@@ -876,6 +879,9 @@ def on_callback(cq):
         if admin: admin_callback(chat, mid, u, data)
         return
     note = None
+    if data.startswith('l:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'])
+        return applink.callback(u, chat, data)
     if locked(u) and data not in ('m:home', 'm:help', 'm:fb', 's:lang'): data = 'm:home'
     if data.startswith('p:'): return pay.callback(cq, u, chat, mid, data)
     if data.startswith('k:'):
@@ -1339,6 +1345,7 @@ def main():
     global db
     db = DB()
     pay.init(sys.modules[__name__])
+    applink.init()
     webpush.setup(db, tonapi, incoming_from_event, fmt, parse_address, log)
     bind_admins()
     log('db:', 'postgres' if db.pg else 'sqlite (временная, задай DATABASE_URL)', '| admins:', ', '.join(ADMINS) or '—')
