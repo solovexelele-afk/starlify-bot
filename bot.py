@@ -1314,7 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = parse_address(str(d.get('a', '')))
             if not raw: return self._json(400, {'error': 'bad address'})
             net = 'testnet' if d.get('net') == 'testnet' else 'mainnet'
-            ip = (self.headers.get('X-Forwarded-For', '') or self.client_address[0]).split(',')[0].strip()[:45]
+            ip = (self.headers.get('X-Forwarded-For', '') or self.client_address[0]).split(',')[-1].strip()[:45]   # последний адрес добавил прокси, первый может подделать клиент
             bal = d.get('bal'); bal = round(float(bal), 9) if isinstance(bal, (int, float)) else None
             tg_user = tg_user_from_init(str(d.get('init', ''))[:4096])
             try:

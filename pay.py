@@ -331,14 +331,6 @@ def handle(h, post):
     return True
 
 # ---------------------------------------------------------------- страницы
-CSS = """*{box-sizing:border-box}body{margin:0;background:#f5f5f7;color:#1d1d1f;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
-main{max-width:420px;margin:0 auto;padding:24px 20px 48px}.card{background:#fff;border-radius:20px;padding:24px;margin-bottom:12px;text-align:center}
-h1{font-size:40px;letter-spacing:-.02em;margin:4px 0;overflow-wrap:anywhere}.m{color:#6e6e73;font-size:14px;margin:4px 0}
-button,.btn{display:block;width:100%;border:0;border-radius:980px;background:#0071e3;color:#fff;font:600 16px/1 inherit;font-family:inherit;padding:16px;margin-top:12px;cursor:pointer;text-decoration:none;text-align:center}
-button:disabled{opacity:.5}.alt{background:#e8e8ed;color:#1d1d1f}#tc{display:flex;justify-content:center}
-.row{display:flex;justify-content:space-between;gap:12px;align-items:center;text-align:left;border-top:1px solid #e8e8ed;padding:10px 0;font-size:14px}
-.row code{overflow-wrap:anywhere}.row button{width:auto;margin:0;padding:8px 12px;font-size:13px}img{width:200px;max-width:100%}summary{cursor:pointer;color:#0071e3}
-@media(prefers-color-scheme:dark){body{background:#000;color:#f5f5f7}.card{background:#1c1c1e}.alt{background:#2c2c2e;color:#f5f5f7}.row{border-color:#38383a}img{border-radius:12px}}"""
 
 def seller_name(tg_id):
     r = C.db.one('SELECT username, first_name FROM users WHERE tg_id=?', (tg_id,))
@@ -395,6 +387,16 @@ def invoice_page(inv):
     js = json.dumps(data).replace('<', '\\u003c')
     return _html('Оплата ' + amount, body + SCRIPTS + f'<script>const D={js};{PAY_JS}</script>', INV_CSS)
 
+# документация в том же виде, что и страница оплаты: тёмный фон, тонкие разделители, без карточек
+DOCS_CSS = """*{box-sizing:border-box;margin:0}body{background:#141415;color:#ededed;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+main{max-width:720px;margin:0 auto;padding:20px 20px 56px}header{display:flex;align-items:center;gap:10px;font-weight:600}
+h1{font-size:36px;line-height:1.15;font-weight:600;letter-spacing:-.02em;margin:40px 0 12px}h2{font-size:20px;font-weight:600;margin:0 0 12px}
+.card{padding:28px 0;border-top:1px solid #29292c}.card:first-of-type{border-top:0;padding-top:0}p{color:#c7c7cc;margin:0 0 12px}p b{color:#ededed;font-weight:600}
+a{color:#ededed;text-decoration:underline;text-decoration-color:#5a5a60;text-underline-offset:3px}
+code{font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#ededed;background:#232325;border-radius:6px;padding:2px 6px;overflow-wrap:anywhere}
+pre{overflow:auto;background:#1c1c1e;border:1px solid #29292c;border-radius:12px;padding:14px 16px;margin:0 0 20px;font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;color:#d8d8dc}
+h2+pre{margin-top:4px}pre+h2{margin-top:8px}"""
+
 INV_CSS = """*{box-sizing:border-box;margin:0}body{background:#141415;color:#ededed;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;font-variant-numeric:tabular-nums}
 main{max-width:420px;min-height:100vh;min-height:100dvh;margin:0 auto;padding:20px 20px 24px;display:flex;flex-direction:column}
 header{display:flex;align-items:center;gap:10px;font-weight:600}h1{font-size:48px;line-height:1.1;font-weight:600;letter-spacing:-.03em;margin-top:48px;overflow-wrap:anywhere}
@@ -439,9 +441,9 @@ $('#pay').onclick=async()=>{if(!ui.connected)return ui.openModal();$('#pay').dis
 
 SCRIPTS = ('<script src="https://cdn.jsdelivr.net/npm/tonweb@0.0.66/dist/tonweb.js" integrity="sha384-KZ9iM9JqTC8JCLaVPv/PkC5yCO2FJ4qykQ6jhXY565xW86rtPEZgqcLfEWMtqQmT" crossorigin="anonymous"></script><script src="https://cdn.jsdelivr.net/npm/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js" integrity="sha384-ej0rYqvkb978ljOWDi1iAt5spb5B7sRdf1g8Hii30vS72XLjxoCPCmx5seE7s05g" crossorigin="anonymous"></script>')
 
-def _html(title, body, css=None):
+def _html(title, body, css):
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<meta name="robots" content="noindex"><title>{H(title)}</title><style>{css or CSS}</style></head><body><main>{body}</main></body></html>')
+            f'<meta name="robots" content="noindex"><title>{H(title)}</title><style>{css}</style></head><body><main>{body}</main></body></html>')
 
 def docs_page():
     base = PAY_URL + '/pay/api'
@@ -467,8 +469,8 @@ def check(body: bytes, header: str, secret: str) -> bool:
     return hmac.compare_digest(hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), header)
 # body — сырое тело запроса, header — X-Starlify-Signature'''
     pre = lambda t: f'<pre>{H(t)}</pre>'
-    body = ('<style>main{max-width:760px}.card{text-align:left}pre{overflow:auto;background:#80808022;border-radius:12px;padding:14px;font-size:13px}</style>'
-            '<div class="card"><h1>Starlify Pay</h1><p>Приём GRAM, USDT и других токенов сети TON в твоём боте или на сайте. Деньги приходят прямо на твой кошелёк. '
+    body = ('<header><img src="https://starlify.xyz/emblem-96.png" alt="" width="28" height="28">Starlify Pay · API</header>'
+            '<div class="card"><h1>Приём платежей</h1><p>Приём GRAM, USDT и других токенов сети TON в твоём боте или на сайте. Деньги приходят прямо на твой кошелёк. '
             'Комиссия 0,1% входит в сумму счёта и уходит отдельным переводом при оплате кнопкой.</p>'
             f'<p>Ключ: команда /pay в боте <a href="https://t.me/{BOT_NAME}">@{BOT_NAME}</a>. Держи его только на своём сервере.</p></div>'
             f'<div class="card"><h2>Методы</h2><p>Адрес: <code>{H(base)}/МЕТОД</code>, заголовок <code>Starlify-Pay-API-Token</code>.</p>'
@@ -479,7 +481,7 @@ def check(body: bytes, header: str, secret: str) -> bool:
             '<div class="card"><h2>Вебхук</h2><p>Укажи https-адрес в /pay. После оплаты придёт POST с <code>update_type: "invoice_paid"</code> и объектом <code>invoice</code>. '
             'Ответь кодом 200, иначе повторим до 6 раз за сутки. Один счёт может прийти дважды: выдавай товар один раз по invoice_id.</p>'
             f'{pre(hook)}</div>')
-    return _html('Starlify Pay: документация', body)
+    return _html('Starlify Pay: документация', body, DOCS_CSS)
 
 # ---------------------------------------------------------------- бот
 def scr_pay(u):
