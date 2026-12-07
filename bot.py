@@ -335,6 +335,7 @@ def find_user(token):
 
 import pay
 import applink
+import gifts
 import checks
 import receipts
 import webpush
@@ -821,6 +822,9 @@ def on_message(m):
     if banned and banned[0] and not admin:
         send(chat, '⛔ Доступ к боту ограничен.' + (f'\nПричина: {H(banned[1])}' if banned[1] else '')); return
     text = (m.get('text') or '').strip()
+    sp = m.get('successful_payment')
+    if sp and str(sp.get('invoice_payload', '')).startswith('giftfund:'): return gifts.paid(chat, sp)
+    if admin and text.split()[:1] == ['/gift']: pending.pop(chat, None); return gifts.command(chat, text[5:].strip())
     st = pending.get(chat)
     if text == '/start pay' and not locked(u): pending.pop(chat, None); return send(chat, *pay.scr_pay(u))   # кнопка с сайта
     inv = re.fullmatch(r'/start inv_([0-9a-f]{16})', text)
@@ -881,6 +885,10 @@ def on_callback(cq):
         if admin: admin_callback(chat, mid, u, data)
         return
     note = None
+    if data.startswith('g:'):
+        tg('answerCallbackQuery', callback_query_id=cq['id'])
+        if admin: gifts.callback(chat, data)
+        return
     if data.startswith('l:'):
         tg('answerCallbackQuery', callback_query_id=cq['id'])
         return applink.callback(u, chat, data)
@@ -1325,10 +1333,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if 'message' in upd: on_message(upd['message'])
             elif 'callback_query' in upd: on_callback(upd['callback_query'])
+            elif 'pre_checkout_query' in upd: gifts.pre_checkout(upd['pre_checkout_query'])
         except Exception as e: log('update error', repr(e))
 
 def setup_telegram():
-    r = tg('setWebhook', url=f'{PUBLIC_URL}/tg/{WEBHOOK_SECRET}', secret_token=WEBHOOK_SECRET, allowed_updates=['message', 'callback_query'])
+    r = tg('setWebhook', url=f'{PUBLIC_URL}/tg/{WEBHOOK_SECRET}', secret_token=WEBHOOK_SECRET, allowed_updates=['message', 'callback_query', 'pre_checkout_query'])
     log('webhook:', r.get('ok'), r.get('description', ''))
     tg('setChatMenuButton', menu_button={'type': 'web_app', 'text': 'Кошелёк', 'web_app': {'url': WALLET_URL}})
     tg('setMyCommands', commands=[{'command': 'start', 'description': 'Меню'}, {'command': 'app', 'description': 'Подключить приложение'}, {'command': 'balance', 'description': 'Баланс'},
@@ -1348,6 +1357,7 @@ def main():
     db = DB()
     pay.init(sys.modules[__name__])
     applink.init()
+    gifts.init(sys.modules[__name__])
     webpush.setup(db, tonapi, incoming_from_event, fmt, parse_address, log)
     bind_admins()
     log('db:', 'postgres' if db.pg else 'sqlite (временная, задай DATABASE_URL)', '| admins:', ', '.join(ADMINS) or '—')
