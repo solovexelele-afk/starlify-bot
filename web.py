@@ -47,6 +47,8 @@ def handle(h, action):
             if banned and banned[0]: return pay._json(h, 403, {'error': 'Доступ ограничен'})
         elif action in applink.BLOCKED: return pay._json(h, 403, {'error': 'Это действие доступно только в кошельке внутри Telegram'})
         if action == 'profile': return pay._json(h, 200, applink.profile(u))
+        if action == 'burn_ask': return pay._json(h, 200, applink.burn_ask(u, d.get('symbol', ''), d.get('amount', '')))
+        if action == 'burn_poll': return pay._json(h, 200, applink.burn_poll(u, str(d.get('id', ''))[:32]))
         pay._json(h, 200, run(u, action, d))
     except pay.PayError as e: pay._json(h, 400, {'error': str(e)})
     except Exception as e:
