@@ -501,6 +501,8 @@ BACK = lambda: [[C.B('‹ Starlify Pay', 'p:home')]]
 def show_invoice(chat, iid):
     inv = get_invoice(iid)
     if not inv: return C.send(chat, 'Счёт не найден', [[C.B('‹ В меню', 'm:home')]])
+    # после срока перевод уже не засчитается, поэтому кнопки оплаты не показываем
+    if inv['status'] == 'active' and C.now() > inv['expires']: inv['status'] = 'expired'
     p = public(inv)
     st = {'active': 'ждёт оплаты', 'paid': 'оплачен ✅', 'expired': 'просрочен'}[inv['status']]
     kb = [[{'text': '💼 Оплатить из Starlify', 'web_app': {'url': wallet_link(iid)}, 'style': 'success'}],
