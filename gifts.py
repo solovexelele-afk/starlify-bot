@@ -37,17 +37,28 @@ def command(chat, args):
     else: uid = int(who)
     key = secrets.token_hex(8)
     with _lock: _pending[key] = {'admin': chat, 'user': uid, 'gift': gift, 'text': text}
-    C.send(chat, f'Отправить {gift["emoji"]} за {gift["stars"]} ⭐ пользователю <code>{uid}</code>?\nПодпись: {C.H(text)}\nБаланс бота: {_balance()} ⭐',
-           [[C.B('✅ Отправить', f'g:ok:{key}'), C.B('Отмена', f'g:no:{key}')]])
+    have = _balance(); lack = _lack(gift['stars'], have)
+    ask = f'Отправить {gift["emoji"]} за {gift["stars"]} ⭐ пользователю <code>{uid}</code>?\nПодпись: {C.H(text)}\nБаланс бота: {have} ⭐'
+    kb = [[C.B('✅ Отправить', f'g:ok:{key}'), C.B('Отмена', f'g:no:{key}')]]
+    if lack:
+        ask += f'\n\nНе хватает {lack} ⭐. Пополни, потом нажми «Отправить».'
+        kb.insert(0, [C.B(f'Пополнить на {lack} ⭐', f'g:top:{lack}')])
+    C.send(chat, ask, kb)
+
+def _lack(price, have): return max(price - have, 0) if isinstance(have, int) else 0
 
 def callback(chat, data):
     """Вызывается только для админов."""
     _, act, arg = data.split(':', 2)
     if act == 'top':
         n = int(arg)
-        if n not in G.TOPUPS: return
+        if not 1 <= n <= 10000: return
         return C.tg('sendInvoice', chat_id=chat, title='Баланс бота', description=f'Пополнить баланс бота на {n} ⭐ для подарков',
                     payload=f'giftfund:{n}', currency='XTR', prices=[{'label': f'{n} звёзд', 'amount': n}])
+    if act == 'ok':
+        with _lock: p = _pending.get(arg)
+        lack = _lack(p['gift']['stars'], _balance()) if p else 0
+        if lack: return C.send(chat, f'Не хватает {lack} ⭐. Пополни и нажми «Отправить» ещё раз.', [[C.B(f'Пополнить на {lack} ⭐', f'g:top:{lack}')]])
     with _lock: p = _pending.pop(arg, None)       # второе нажатие уже ничего не найдёт
     if not p or p['admin'] != chat: return C.send(chat, 'Запрос уже не действует.')
     if act != 'ok': return C.send(chat, 'Отменено.')
