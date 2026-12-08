@@ -208,7 +208,8 @@ def quote(pid, amount):
     if amount < MIN_WITHDRAW: raise pay.PayError(f'Минимальный вывод {fmt(MIN_WITHDRAW)} GRAM, доступно {fmt(max(free, 0))}')
     if amount > free: raise pay.PayError(f'Доступно {fmt(max(free, 0))} GRAM (с учётом комиссии сети {fmt(GAS)})')
     check_limit(pid, amount)
-    fee = amount * FEE_PERCENT // 100
+    p = None if pid.startswith('chk:') else projects.get(pid)
+    fee = 0 if p and pay.fee_free(p['owner']) else amount * FEE_PERCENT // 100
     return amount, amount - fee, fee
 
 def spent_today(pid):
@@ -395,5 +396,5 @@ def _confirm_screen(pid, uid, dest, amount, receive, fee):
     token = secrets.token_hex(6)
     _drafts[token] = {'pid': pid, 'by': uid, 'dest': dest, 'amount': amount, 'until': pay.C.now() + 600}
     return ( f'<b>Проверь вывод</b>' + (' (тест)' if TEST else '') + f'\n\nАдрес: <code>{show_address(dest)}</code>\n'
-                f'Списываю: {fmt(amount)} GRAM\nКомиссия сервиса {FEE_PERCENT}%: {fmt(fee)} GRAM\nПридёт: <b>{fmt(receive)} GRAM</b>\n'
+                f'Списываю: {fmt(amount)} GRAM\n' + (f'Комиссия сервиса {FEE_PERCENT}%: {fmt(fee)} GRAM\n' if fee else 'Без комиссии сервиса\n') + f'Придёт: <b>{fmt(receive)} GRAM</b>\n'
                 f'Комиссия сети {fmt(GAS)} GRAM спишется отдельно.', [[_b('✅ Подтвердить', f'p:j:wdok:{pid}:{token}')]] + _back(pid))

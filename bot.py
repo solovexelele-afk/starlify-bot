@@ -346,20 +346,21 @@ pending = {}   # chat -> {'t': 'bc'|'msg'|'find'|'reason'|'add', ...}
 def scr_home(u):
     if locked(u): return scr_gate()
     a = user_addrs(u['id'])
-    text = (f'<b>Starlify Wallet</b>\n\n'
-            f'TON-кошелёк прямо в Telegram: TON, USDT, NFT, обмен и подключение к сайтам.\n\n'
-            + (f'Слежу за {len(a)} {"адресом" if len(a) == 1 else "адресами"} и пишу о каждом поступлении 🔔' if a else
-               'Открой кошелёк кнопкой ниже: адрес подключится сам, и я буду писать о каждом поступлении 🔔'))
-    kb = [[WALLET], [B('💰 Баланс', 'm:bal'), B('📈 Курс TON', 'm:price')],
-          [B('📋 Мои адреса', 'm:addrs'), B('🧾 История', 'm:hist')],
-          [B('🎯 Сигнал о цене', 'm:alerts'), B('⚙️ Уведомления', 'm:set')],
-          [B('📤 Получить', 'm:recv'), B('💸 Запросить сумму', 'm:req')],
-          [B('🧾 Starlify Pay: приём оплат', 'p:home')],
-          [B('📥 Скачать', 'm:dl'), {'text': '🌐 Сайт', 'url': SITE}],
-          [B('Язык: русский', 's:lang')],
-          [B('✍️ Разработчику', 'm:fb'), B('❓ Помощь', 'm:help')]]
-    if is_admin(u): kb.append([B('🛠 Админка', 'ad:home')])
+    text = ('<b>Starlify Wallet</b>\n\n' + ('Напишу о каждом поступлении.' if a else
+            'Открой кошелёк: адрес подключится сам, и я буду писать о поступлениях.'))
+    kb = [[WALLET], [B('Получить', 'm:recv'), B('История', 'm:hist')],
+          [B('Курс TON', 'm:price'), B('Starlify Pay', 'p:home')], [B('Ещё', 'm:more')]]
     return text, kb
+
+def scr_more(u):
+    kb = [[B('Баланс', 'm:bal'), B('Мои адреса', 'm:addrs')],
+          [B('Уведомления', 'm:set'), B('Сигнал о цене', 'm:alerts')],
+          [B('Запросить сумму', 'm:req'), B('Скачать', 'm:dl')],
+          [B('Помощь', 'm:help'), B('Разработчику', 'm:fb')],
+          [{'text': 'Сайт', 'url': SITE}, B('Язык: русский', 's:lang')]]
+    if is_admin(u): kb.append([B('Админка', 'ad:home')])
+    kb.append([B('‹ Назад', 'm:home')])
+    return '<b>Ещё</b>', kb
 
 def scr_download():
     text = ('📥 <b>Скачать Starlify Wallet</b>\n\n'
@@ -603,6 +604,9 @@ EN += [
  ('Сколько GRAM отложить в копилку?', 'How much GRAM to put into savings?'), ('Сколько GRAM достать из копилки?', 'How much GRAM to take from savings?'),
 ]
 EN += [('Вывод от ', 'Withdrawals from '), (', комиссия сервиса ', ', service fee '), (' и комиссия сети.', ' plus the network fee.')]
+EN += [('Напишу о каждом поступлении.', 'I will message you about every incoming payment.'),
+       ('Открой кошелёк: адрес подключится сам, и я буду писать о поступлениях.', 'Open the wallet: the address connects itself and I will tell you about incoming payments.'),
+       ('Ещё</b>', 'More</b>'), ('Ещё', 'More'), ('Удалить', 'Delete'), ('Без комиссии сервиса', 'No service fee')]
 EN.sort(key=lambda p: -len(p[0]))
 
 def en(text):
@@ -623,9 +627,13 @@ def gram(text):
     parts = re.split(r'(«[^»]*»)', text)
     return ''.join(p if p.startswith('«') else re.sub(r'(?<!сети )(?<!network )\bTON\b(?!\s?Connect| network|-|\.[a-z])', 'GRAM', p) for p in parts)
 
+DECOR = re.compile(r'(?m)^((?:<b>)?)(?:💼|💰|📈|📉|📋|🧾|🎯|⚙|📤|📥|💸|🌐|✍|❓|🛠|🔄|➕|🔔|🔕|💱|🤖|🖥|🧩|💳|🎁|👥|↩|🔒|💎|✉)\ufe0f?[ \u00a0]*(?=\S)')
+
+def plain(text): return DECOR.sub(r'\1', text)
+
 def localize(chat, text, kb):
     if lang_of(chat) == 'en': text, kb = en(text), en_kb(kb)
-    return gram(text), [[dict(b, text=gram(b['text'])) for b in row] for row in kb] if kb else kb
+    return plain(gram(text)), [[dict(b, text=plain(gram(b['text']))) for b in row] for row in kb] if kb else kb
 
 # ---------------------------------------------------------------- картинки: шапка меню и график цены
 BG, INK, MUTE, LINE = (14, 15, 18), (242, 242, 242), (138, 140, 150), (38, 40, 46)
@@ -649,6 +657,40 @@ def banner_png():
     d.text((640 * k, 375 * k), 'Starlify Wallet', font=ImageFont.load_default(size=76 * k), fill=INK, anchor='mm')
     d.text((640 * k, 450 * k), 'starlify.xyz', font=ImageFont.load_default(size=34 * k), fill=MUTE, anchor='mm')
     _banner = _png(im.resize((1280, 520), Image.LANCZOS)); return _banner
+
+_cards = {}
+def home_card(u):
+    """Картинка главного экрана с настоящим балансом. Нет адресов или сети — None, тогда обычная шапка."""
+    a = user_addrs(u['id'])
+    if not a: return None
+    lang = lang_of(u['id']); key = (u['id'], lang, tuple(r for _, r in a))
+    c = _cards.get(key)
+    if c and time.time() - c[0] < 60: return c[1]
+    rows = [balance_of(r) for _, r in a]
+    ton, total = sum(x[0] for x in rows), sum(x[2] for x in rows)
+    r = ton_rates()
+    png = card_png(total, ton, r.get('usd'), str(r.get('ch') or ''), lang == 'en')
+    if len(_cards) > 500: _cards.clear()
+    _cards[key] = (time.time(), png); return png
+
+def card_png(total, ton, price, change, english):
+    from PIL import Image, ImageDraw, ImageFont
+    k = 2; W, H_ = 1280, 640
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fonts', 'DejaVuSans.ttf')
+    def F(size): return ImageFont.truetype(path, size * k)
+    im = Image.new('RGB', (W * k, H_ * k), BG); d = ImageDraw.Draw(im)
+    def text(x, y, s, size, fill=INK, anchor='ls'): d.text((x * k, y * k), s, font=F(size), fill=fill, anchor=anchor)
+    d.polygon([(((x - 428) * .3 + 80) * k, ((y - 282) * .3 + 66) * k) for x, y in LOGO_S], fill=INK)
+    text(158, 118, 'Starlify Wallet', 38)
+    text(80, 270, 'Total balance' if english else 'Общий баланс', 36, MUTE)
+    big = '$' + fmt(total, 2)
+    text(76, 410, big, 132 if len(big) < 11 else 96)
+    text(80, 480, f'{fmt(ton)} GRAM', 40, MUTE)
+    d.line([(80 * k, 535 * k), ((W - 80) * k, 535 * k)], fill=LINE, width=2 * k)
+    if price:
+        text(80, 595, ('Gram price' if english else 'Курс Gram') + f'  ${fmt(price, 4)}', 34, MUTE)
+        if change: text(W - 80, 595, change, 34, DOWN if change.startswith(('-', '−')) else UP, 'rs')
+    return _png(im.resize((W, H_), Image.LANCZOS))
 
 _charts = {}
 def chart_points(days):
@@ -688,7 +730,11 @@ def drop(chat, mid):
 def show_home(u, chat, mid=None):
     t, kb = scr_home(u)
     try:
-        if send_photo(chat, banner_png(), t, kb).get('ok'): return drop(chat, mid)
+        png = None
+        if not locked(u):
+            try: png = home_card(u)
+            except Exception as e: log('card error', repr(e))
+        if send_photo(chat, png or banner_png(), t, kb).get('ok'): return drop(chat, mid)
     except Exception as e: log('banner error', repr(e))
     return show(chat, mid, t, kb)
 
@@ -753,14 +799,14 @@ def scr_addrs(u):
     a = user_addrs(u['id'])
     if not a: return 'Адресов пока нет.\n\nОткрой кошелёк, и он подключится сам. Или пришли любой адрес сообщением.', [[WALLET], [dict(B('➕ Привязать адрес', 'm:add'), style='success')], [B('‹ Назад', 'm:home')]]
     text = '<b>Мои адреса</b>\n\n' + '\n'.join(f'{i + 1}. <code>{friendly(r)}</code>' for i, (_, r) in enumerate(a))
-    kb = [[B(f'💰 {i + 1}. {short(friendly(r))}', f'a:bal:{aid}'), dict(B('🗑', f'a:del:{aid}'), style='danger')] for i, (aid, r) in enumerate(a)]
+    kb = [[B(f'{i + 1}. {short(friendly(r))}', f'a:bal:{aid}'), dict(B('Удалить', f'a:del:{aid}'), style='danger')] for i, (aid, r) in enumerate(a)]
     if len(a) < MAX_ADDRS: kb.append([dict(B('➕ Привязать ещё', 'm:add'), style='success')])
     kb.append([B('‹ Назад', 'm:home')])
     return text, kb
 
 def balance_text(raw):
     ton, jets, total = balance_of(raw)
-    lines = [f'<b>{short(friendly(raw))}</b>', f'💎 {fmt(ton)} TON {usd(ton * ton_usd())}']
+    lines = [f'<b>{short(friendly(raw))}</b>', f'• {fmt(ton)} TON {usd(ton * ton_usd())}']
     lines += [f'• {fmt(amt)} {H(sym)} {usd(v)}' for sym, amt, v in jets[:8]]
     lines.append(f'Итого: <b>${fmt(total, 2)}</b>')
     return '\n'.join(lines)
@@ -904,6 +950,7 @@ def on_callback(cq):
         days = int(data[2:]) if data[2:] in ('1', '7', '30') and data.startswith('c:') else 1
         return show_price(chat, mid, days)
     if data == 'm:home': t, kb = scr_home(u)
+    elif data == 'm:more': t, kb = scr_more(u)
     elif data == 'm:addrs': t, kb = scr_addrs(u)
     elif data == 'm:help': t, kb = HELP, [[B('‹ В меню', 'm:home')]]
     elif data == 'm:set': t, kb = scr_settings(u)
@@ -924,7 +971,7 @@ def on_callback(cq):
     elif data == 's:out':
         db.run('UPDATE users SET out_alerts=1-COALESCE(out_alerts,1) WHERE tg_id=?', (u['id'],)); t, kb = scr_settings(u)
     elif data == 's:lang':
-        db.run('UPDATE users SET lang=? WHERE tg_id=?', ('ru' if lang_of(u['id']) == 'en' else 'en', u['id'])); t, kb = scr_home(u)
+        db.run('UPDATE users SET lang=? WHERE tg_id=?', ('ru' if lang_of(u['id']) == 'en' else 'en', u['id'])); t, kb = scr_gate() if locked(u) else scr_more(u)
     elif data == 'm:alerts': pending.pop(chat, None); t, kb = scr_alerts(u)
     elif data == 'al:add':
         pending[chat] = {'t': 'alert'}

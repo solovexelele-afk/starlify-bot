@@ -43,6 +43,8 @@ def init(core):
     except Exception: pass
     try: D.run('ALTER TABLE invoices ADD COLUMN nofee INTEGER DEFAULT 0')
     except Exception: pass
+    try: D.run('ALTER TABLE invoices ADD COLUMN free INTEGER DEFAULT 0')
+    except Exception: pass
     projects.init()
     if D is not C.db: move_data()
 
@@ -93,10 +95,17 @@ def fee_units(units, asset):
 
 def fee_of(inv):
     """На баланс проекта поступления без комиссии: она берётся при выводе."""
-    return 0 if inv['nofee'] else fee_units(int(inv['units']), inv['asset'])
+    return 0 if inv['nofee'] or inv.get('free') else fee_units(int(inv['units']), inv['asset'])
+
+def fee_free(tg_id, wallet=''):
+    """Свои проекты сервис не облагает: комиссия ушла бы на тот же кошелёк отдельным переводом и съела бы газ."""
+    try: own = tg_id in C.admin_ids()
+    except Exception: own = False
+    fee = C.parse_address(FEE_WALLET)
+    return own or bool(fee and wallet and C.parse_address(wallet) == fee)
 
 # ---------------------------------------------------------------- счета
-COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx, testnet, project, nofee'
+COLS = 'id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, paid_at, payer, tx, testnet, project, nofee, free'
 def _row(r): return dict(zip(COLS.replace(' ', '').split(','), r)) if r else None
 def get_invoice(iid): return _row(D.one(f'SELECT {COLS} FROM invoices WHERE id=?', (str(iid),)))
 def page_url(iid): return f'{PAY_URL}/pay/i/{iid}'
@@ -168,10 +177,10 @@ def create_invoice(mc, p):
     pid = mc.get('project')
     if pid and asset == 'TON' and balance.enabled() and bool(test) == balance.TEST and balance._mode(pid) == 'balance':
         wallet, nofee = balance.pool_address(), 1
-    D.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet, project, nofee) '
-             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?)",
+    D.run('INSERT INTO invoices (id, tg_id, wallet, asset, symbol, decimals, units, description, payload, success_url, status, created, expires, testnet, project, nofee, free) '
+             "VALUES (?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?)",
              (iid, mc['tg_id'], wallet, asset, sym, dec, str(units), str(p.get('description') or '')[:300],
-              str(p.get('payload') or '')[:1000], url, t, t + ttl, test, mc.get('project', ''), nofee))
+              str(p.get('payload') or '')[:1000], url, t, t + ttl, test, mc.get('project', ''), nofee, int(fee_free(mc['tg_id'], mc['wallet']))))
     return get_invoice(iid)
 
 # ---------------------------------------------------------------- проверка оплаты в блокчейне
